@@ -1,5 +1,12 @@
 # 放到 fork 后的仓库里：.github/workflows/build-firmware.yml
 # 触发方式：仓库页面 Actions -> Build ZWRT Firmware -> Run workflow -> 选机型
+# 相比第一版新增：
+#   1) 内核心项补丁（INET_DIAG / NETLINK_DIAG，BTF 可选）
+#   2) passwall + sing-box + xray + prism 及其全部 kmod
+#   3) Vantage 主题/仪表盘/流量/中文包，作为 src-git feed 从源码编进镜像
+#   4) ZeroTier 1.16.2 + LuCI 界面 + 中文包（依赖 kmod-tun）
+#   5) 首次启动自动把 LuCI 主题切到 Vantage（files overlay 的 uci-defaults）
+#   6) make defconfig 后校验关键包没被丢掉，避免白跑 90 分钟
 name: Build ZWRT Firmware
 
 on:
@@ -8,7 +15,7 @@ on:
       device:
         description: '目标机型（Device slug）'
         required: true
-        default: 'zte_g7615av5'
+        default: 'zte_f7005mv3'
         type: choice
         options:
           - zte_g7615av5
@@ -30,6 +37,11 @@ on:
         required: false
         type: boolean
         default: true
+      dae:
+        description: '编入 dae（需打开内核 BTF，编译更慢、体积更大）'
+        required: false
+        type: boolean
+        default: false
       branch:
         description: '源码分支'
         required: true
@@ -49,11 +61,11 @@ concurrency:
 jobs:
   build:
     name: Build ${{ inputs.device }}
-    # 免费 runner 单 job 上限 6 小时，这里留 10 分钟余量
     runs-on: ubuntu-24.04
     timeout-minutes: 350
     env:
       DEVICE: ${{ inputs.device }}
+      WITH_DAE: ${{ inputs.dae }}
     steps:
       - name: 清理 runner 预装软件腾磁盘
         run: |
@@ -84,7 +96,33 @@ jobs:
             libtool libyaml-dev libz-dev lld llvm lrzsz mkisofs msmtp nano ninja-build p7zip \
             p7zip-full patch pkgconf python3 python3-pip python3-ply python3-docutils \
             python3-pyelftools qemu-utils re2c rsync scons squashfs-tools subversion swig \
-            texinfo uglifyjs upx-ucl unzip vim wget xmlto xxd zlib1g-dev zstd
+            texinfo uglifyjs upx-ucl unzip vim wget xmlto xxd zlib1g-dev zstd \
+            dwarves       # pahole，供 BTF 使用
+
+      - name: 补内核配置项（diagnostic / 可选 BTF）
+        run: |
+          set -e
+          KCFG=target/linux/zte/zx279133/config-7.3
+          cp "$KCFG" "$KCFG.orig"
+
+          # sing-box / passwall 需要 inet_diag、netlink_diag 内核模块
+          sed -i 's|^# CONFIG_INET_DIAG is not set$|CONFIG_INET_DIAG=m|'     "$KCFG"
+          sed -i 's|^# CONFIG_NETLINK_DIAG is not set$|CONFIG_NETLINK_DIAG=m|' "$KCFG"
+
+          # 保险：nft tproxy/socket 原本就是 =m，若被改空则补回
+          for opt in NFT_TPROXY NFT_SOCKET NFT_REDIR NFT_NAT; do
+            grep -q "^CONFIG_${opt}=" "$KCFG" || echo "CONFIG_${opt}=m" >> "$KCFG"
+          done
+
+          # dae 需要内核 BTF（CO-RE），否则运行期加载 eBPF 会失败
+          if [ "$WITH_DAE" = "true" ]; then
+            sed -i 's|^# CONFIG_DEBUG_INFO_BTF is not set$|CONFIG_DEBUG_INFO_BTF=y|' "$KCFG"
+            echo 'CONFIG_DEBUG_INFO=y' >> "$KCFG"
+            echo 'CONFIG_DEBUG_INFO_BTF=y' >> "$KCFG"
+          fi
+
+          echo "==== 改动后的关键项 ===="
+          grep -E 'INET_DIAG|NETLINK_DIAG|NFT_TPROXY|NFT_SOCKET|DEBUG_INFO_BTF' "$KCFG" || true
 
       - name: 准备 ccache 缓存
         uses: actions/cache@v4
@@ -97,10 +135,19 @@ jobs:
             ccache-${{ inputs.branch }}-${{ inputs.device }}-
             ccache-${{ inputs.branch }}-
 
-      - name: feeds 更新与安装
+      - name: feeds 更新与安装（含 Vantage 主题源）
         run: |
+          # Vantage 仓库是标准 LuCI feed 结构（luci-theme-vantage / luci-app-vantage /
+          # luci-app-vantage-traffic …），直接用 src-git 挂进来，固定到 v1.3.8 tag
+          grep -q '^src-git vantage' feeds.conf.default || \
+            echo 'src-git vantage https://github.com/anothaDev/luci-theme-vantage.git^v1.3.8' \
+              >> feeds.conf.default
+          echo "==== feeds.conf.default ===="; cat feeds.conf.default
           ./scripts/feeds update -a
           ./scripts/feeds install -a
+          echo "==== vantage 相关包是否已安装进构建树 ===="
+          ls -d feeds/vantage/*/ 2>/dev/null || true
+          ls package/feeds/vantage/ 2>/dev/null || true
 
       - name: 生成 .config
         run: |
@@ -111,12 +158,109 @@ jobs:
             "CONFIG_TARGET_zte_zx279133_DEVICE_${DEVICE}=y" \
             'CONFIG_CCACHE=y' \
             > .config
+
+          # ---- 透明代理内核侧 ----
+          printf '%s\n' \
+            'CONFIG_PACKAGE_kmod-nft-core=y' \
+            'CONFIG_PACKAGE_kmod-nft-nat=y' \
+            'CONFIG_PACKAGE_kmod-nft-tproxy=y' \
+            'CONFIG_PACKAGE_kmod-nft-socket=y' \
+            'CONFIG_PACKAGE_kmod-inet-diag=y' \
+            'CONFIG_PACKAGE_kmod-netlink-diag=y' \
+            'CONFIG_PACKAGE_kmod-npu-tun=y' \
+            'CONFIG_PACKAGE_kmod-tun=y' \
+            'CONFIG_PACKAGE_kmod-veth=y' \
+            'CONFIG_PACKAGE_kmod-sched-core=y' \
+            'CONFIG_PACKAGE_kmod-sched-bpf=y' \
+            'CONFIG_PACKAGE_kmod-xdp-sockets-diag=y' \
+            >> .config
+
+          # ---- 代理软件 ----
+          printf '%s\n' \
+            'CONFIG_PACKAGE_luci-app-passwall=y' \
+            'CONFIG_PACKAGE_luci-i18n-passwall-zh-cn=y' \
+            'CONFIG_PACKAGE_sing-box=y' \
+            'CONFIG_PACKAGE_xray-core=y' \
+            'CONFIG_PACKAGE_luci-app-prism=y' \
+            'CONFIG_PACKAGE_nftables-json=y' \
+            'CONFIG_PACKAGE_ip-full=y' \
+            >> .config
+
+          # ---- Vantage 主题（源码编入镜像，刷机后不用再装 apk）----
+          printf '%s\n' \
+            'CONFIG_PACKAGE_luci-theme-vantage=y' \
+            'CONFIG_PACKAGE_luci-app-vantage=y' \
+            'CONFIG_PACKAGE_luci-app-vantage-traffic=y' \
+            'CONFIG_PACKAGE_luci-i18n-vantage-theme-zh-cn=y' \
+            'CONFIG_PACKAGE_luci-i18n-vantage-zh-cn=y' \
+            'CONFIG_PACKAGE_luci-i18n-vantage-traffic-zh-cn=y' \
+            >> .config
+
+          # ---- ZeroTier（zerotier 1.16.2 + LuCI 界面，依赖 kmod-tun 已在上面选中）----
+          printf '%s\n' \
+            'CONFIG_PACKAGE_zerotier=y' \
+            'CONFIG_PACKAGE_luci-app-zerotier=y' \
+            'CONFIG_PACKAGE_luci-i18n-zerotier-zh-cn=y' \
+            'CONFIG_PACKAGE_libminiupnpc=y' \
+            'CONFIG_PACKAGE_libnatpmp=y' \
+            'CONFIG_PACKAGE_libatomic=y' \
+            >> .config
+
+          # ---- dae（可选）----
+          if [ "$WITH_DAE" = "true" ]; then
+            printf '%s\n' \
+              'CONFIG_PACKAGE_dae=y' \
+              'CONFIG_PACKAGE_dae-geoip=y' \
+              'CONFIG_PACKAGE_dae-geosite=y' \
+              >> .config
+          fi
+
           if [ "${{ inputs.ramdisk }}" = "true" ]; then
             printf '%s\n' 'CONFIG_TARGET_ROOTFS_INITRAMFS=y' >> .config
           fi
+
           make defconfig
-          echo "==== 实际机型配置 ===="
+
+          echo "==== 关键包是否保留在 .config ===="
+          missing=0
+          for sym in \
+            CONFIG_PACKAGE_kmod-nft-tproxy CONFIG_PACKAGE_kmod-nft-socket \
+            CONFIG_PACKAGE_kmod-inet-diag CONFIG_PACKAGE_kmod-netlink-diag \
+            CONFIG_PACKAGE_luci-app-passwall CONFIG_PACKAGE_sing-box \
+            CONFIG_PACKAGE_luci-app-prism \
+            CONFIG_PACKAGE_luci-theme-vantage CONFIG_PACKAGE_luci-app-vantage \
+            CONFIG_PACKAGE_luci-i18n-vantage-theme-zh-cn \
+            CONFIG_PACKAGE_zerotier CONFIG_PACKAGE_luci-app-zerotier; do
+            if grep -q "^${sym}=y" .config; then
+              echo "  OK   $sym"
+            else
+              echo "::error::defconfig 丢弃了 $sym（依赖不满足），继续编译会白跑"
+              missing=1
+            fi
+          done
+          if [ "$WITH_DAE" = "true" ]; then
+            grep -q '^CONFIG_PACKAGE_dae=y' .config || { echo "::error::dae 未选中"; missing=1; }
+          fi
+          [ "$missing" -eq 0 ] || exit 1
+
           grep -E 'CONFIG_TARGET_zte|DEVICE_|CCACHE|INITRAMFS' .config | head -40
+
+      - name: 预置默认主题为 Vantage（首次启动生效）
+        run: |
+          mkdir -p files/etc/uci-defaults
+          cat > files/etc/uci-defaults/99-zzz-vantage-theme <<'SCRIPT'
+          #!/bin/sh
+          # 仅在镜像里确实带了 vantage 静态文件时才切过去
+          [ -f /www/luci-static/vantage/vantage.css ] || exit 0
+          if [ -f /etc/config/luci ] && [ "$(uci -q get luci.main.mediaurlbase)" != "/luci-static/vantage" ]; then
+              uci -q set luci.main.mediaurlbase='/luci-static/vantage'
+              uci -q commit luci
+          fi
+          rm -rf /tmp/luci-indexcache* /tmp/luci-modulecache/* 2>/dev/null
+          exit 0
+          SCRIPT
+          chmod +x files/etc/uci-defaults/99-zzz-vantage-theme
+          echo "==== 预置脚本 ===="; cat files/etc/uci-defaults/99-zzz-vantage-theme
 
       - name: 下载源码包
         run: make download -j8
@@ -139,6 +283,9 @@ jobs:
           echo "==== 产物列表 ===="
           find bin/targets -type f \( -name '*.bin' -o -name '*.itb' -o -name '*.img' \) \
             -printf '%p  %k KB\n' | sort
+          echo "==== 包含的目标包 ===="
+          grep -E 'passwall|sing-box|prism|kmod-nft-tproxy|kmod-nft-socket|kmod-inet-diag|dae' \
+            bin/targets/zte/zx279133/*.manifest || true
           echo "==== sha256 ===="
           find bin/targets -type f \( -name '*.bin' -o -name '*.itb' \) -exec sha256sum {} \; || true
 
@@ -161,6 +308,6 @@ jobs:
           name: build-log-${{ inputs.device }}-${{ github.run_number }}
           path: |
             build.log
-            logs/
+            target/linux/zte/zx279133/config-7.3.orig
           if-no-files-found: ignore
           retention-days: 7
