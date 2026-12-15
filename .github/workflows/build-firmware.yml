@@ -107,15 +107,33 @@ jobs:
             texinfo uglifyjs upx-ucl unzip vim wget xmlto xxd zlib1g-dev zstd \
             dwarves   # pahole（BTF 用）。别加 bpftool：Ubuntu 24.04 里它是虚拟包，apt 直接装会 exit 100
 
-      - name: 加 8G swap（防并行链接 OOM）
+      - name: 准备 swap（已有就跳过；失败不中断编译）
         run: |
-          set -e
-          sudo fallocate -l 8G /swapfile || sudo dd if=/dev/zero of=/swapfile bs=1M count=8192
-          sudo chmod 600 /swapfile
-          sudo mkswap /swapfile
-          sudo swapon /swapfile
-          swapon --show
+          echo "=== 当前 swap ==="
+          swapon --show || true
           free -h
+          if swapon --show 2>/dev/null | grep -q .; then
+            echo "runner 已有 swap，跳过创建"
+          else
+            sudo swapoff /swapfile 2>/dev/null || true
+            sudo rm -f /swapfile 2>/dev/null || true
+            (sudo fallocate -l 8G /swapfile || sudo dd if=/dev/zero of=/swapfile bs=1M count=8192 status=none) \
+              || echo "::warning::分配 swapfile 失败"
+            sudo chmod 600 /swapfile 2>/dev/null || true
+            sudo mkswap /swapfile || true
+            sudo swapon /swapfile || echo "::warning::swapon 被拒（部分 runner 不允许），继续但不加 swap"
+          fi
+          if swapon --show 2>/dev/null | grep -q .; then
+            echo 'MAKE_JOBS=4' >> "$GITHUB_ENV"
+            echo "有 swap：并行度 -j4"
+          else
+            echo 'MAKE_JOBS=3' >> "$GITHUB_ENV"
+            echo "::warning::没有可用 swap，并行度降为 -j3 以降低 OOM 风险"
+          fi
+          echo "=== 结果 ==="
+          swapon --show || true
+          free -h
+          df -h /
 
       - name: 补内核配置项（diagnostic）
         run: |
@@ -354,13 +372,13 @@ jobs:
       - name: 下载源码包
         run: make download -j8
 
-      - name: 编译（4 核，精简日志）
+      - name: 编译（并行度自动，精简日志）
         shell: bash
         run: |
           set -o pipefail
           free -h
           # 不加 V=s：默认输出已经会打出失败包与编译错误，日志小一个量级，页面不会被截断
-          make -j4 2>&1 | tee build.log
+          make -j"${MAKE_JOBS:-3}" 2>&1 | tee build.log
           rc=${PIPESTATUS[0]}
           if [ "$rc" -ne 0 ]; then
             echo "::error::make 退出码 $rc"
