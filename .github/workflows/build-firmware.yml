@@ -1,12 +1,19 @@
 # 放到 fork 后的仓库里：.github/workflows/build-firmware.yml
 # 触发方式：仓库页面 Actions -> Build ZWRT Firmware -> Run workflow -> 选机型
-# 相比第一版新增：
-#   1) 内核心项补丁（INET_DIAG / NETLINK_DIAG，BTF 可选）
-#   2) passwall + sing-box + xray + prism 及其全部 kmod
-#   3) Vantage 主题/仪表盘/流量/中文包，作为 src-git feed 从源码编进镜像
-#   4) ZeroTier 1.16.2 + LuCI 界面 + 中文包（依赖 kmod-tun）
-#   5) 首次启动自动把 LuCI 主题切到 Vantage（files overlay 的 uci-defaults）
-#   6) make defconfig 后校验关键包没被丢掉，避免白跑 90 分钟
+#
+# v5 相比 v4 的改动（解决“日志太大被页面截断、又不登录看不到”的问题）：
+#   a) 编译去掉 V=s，日志体积掉一个量级，页面不再截断
+#   b) 失败时把错误摘要写进 logs/build-errors.txt 并 push 回仓库分支，
+#      任何人都能直接读（raw 链接），彻底不依赖登录下载日志
+#   c) 同时写进 job 的 Summary 面板 + ::error:: 注解
+#
+# v4 相比 v3 的改动：
+#   1) 新增 6 组包：luci-app-flowproxy、mcfast、fwupdate + luci-app-fwupdate、
+#      lxc + luci-app-lxc、luci-theme-aerowrt
+#   2) BTF 开关从“改 target config-7.3”改为正确的入口：.config 里的
+#      CONFIG_KERNEL_DEBUG_INFO / CONFIG_KERNEL_DEBUG_INFO_BTF（会自动 select DWARVES）
+#   3) 编译前加 8G swap（4 路并行链接容易撞内存上限，OOM 也会表现成 exit 2）
+#   4) 编译失败时用 ::error:: 逐行播报关键错误行 —— 这样不登录 GitHub 也能看到真因
 name: Build ZWRT Firmware
 
 on:
@@ -38,10 +45,10 @@ on:
         type: boolean
         default: true
       dae:
-        description: '编入 dae（需打开内核 BTF，编译更慢、体积更大）'
+        description: '编入 dae（需内核 BTF，编译更慢、体积更大）'
         required: false
         type: boolean
-        default: false
+        default: true
       branch:
         description: '源码分支'
         required: true
@@ -52,7 +59,7 @@ on:
           - master
 
 permissions:
-  contents: read
+  contents: write   # 失败时要把 logs/build-errors.txt 推回分支
 
 concurrency:
   group: build-${{ github.ref }}-${{ inputs.device }}
@@ -76,6 +83,7 @@ jobs:
           sudo docker image prune -af || true
           sudo apt-get clean
           echo "--- 清理后 ---"; df -h /
+          echo "--- 内存 ---"; free -h
 
       - name: 检出源码
         uses: actions/checkout@v4
@@ -97,9 +105,19 @@ jobs:
             p7zip-full patch pkgconf python3 python3-pip python3-ply python3-docutils \
             python3-pyelftools qemu-utils re2c rsync scons squashfs-tools subversion swig \
             texinfo uglifyjs upx-ucl unzip vim wget xmlto xxd zlib1g-dev zstd \
-            dwarves       # pahole，供 BTF 使用
+            dwarves bpftool   # pahole / bpftool：BTF 与 eBPF 编译用
 
-      - name: 补内核配置项（diagnostic / 可选 BTF）
+      - name: 加 8G swap（防并行链接 OOM）
+        run: |
+          set -e
+          sudo fallocate -l 8G /swapfile || sudo dd if=/dev/zero of=/swapfile bs=1M count=8192
+          sudo chmod 600 /swapfile
+          sudo mkswap /swapfile
+          sudo swapon /swapfile
+          swapon --show
+          free -h
+
+      - name: 补内核配置项（diagnostic）
         run: |
           set -e
           KCFG=target/linux/zte/zx279133/config-7.3
@@ -110,19 +128,18 @@ jobs:
           sed -i 's|^# CONFIG_NETLINK_DIAG is not set$|CONFIG_NETLINK_DIAG=m|' "$KCFG"
 
           # 保险：nft tproxy/socket 原本就是 =m，若被改空则补回
-          for opt in NFT_TPROXY NFT_SOCKET NFT_REDIR NFT_NAT; do
+          for opt in NFT_TPROXY NFT_SOCKET NFT_REDIR NFT_NAT NFT_FLOW_OFFLOAD; do
             grep -q "^CONFIG_${opt}=" "$KCFG" || echo "CONFIG_${opt}=m" >> "$KCFG"
           done
 
-          # dae 需要内核 BTF（CO-RE），否则运行期加载 eBPF 会失败
-          if [ "$WITH_DAE" = "true" ]; then
-            sed -i 's|^# CONFIG_DEBUG_INFO_BTF is not set$|CONFIG_DEBUG_INFO_BTF=y|' "$KCFG"
-            echo 'CONFIG_DEBUG_INFO=y' >> "$KCFG"
-            echo 'CONFIG_DEBUG_INFO_BTF=y' >> "$KCFG"
-          fi
+          # mcfast / 组播转发需要桥接与转发相关项（已有则跳过）
+          for opt in BRIDGE BRIDGE_VLAN_FILTERING NETFILTER_XT_MATCH_SOCKET NET_CLS_BPF NET_SCH_INGRESS; do
+            grep -q "^CONFIG_${opt}=" "$KCFG" || echo "CONFIG_${opt}=m" >> "$KCFG"
+          done
 
+          # 注意：BTF 不在 target config 里开，改在 .config 里开 KERNEL_DEBUG_INFO_BTF
           echo "==== 改动后的关键项 ===="
-          grep -E 'INET_DIAG|NETLINK_DIAG|NFT_TPROXY|NFT_SOCKET|DEBUG_INFO_BTF' "$KCFG" || true
+          grep -E 'INET_DIAG|NETLINK_DIAG|NFT_TPROXY|NFT_SOCKET|NFT_FLOW|NET_CLS_BPF|DEBUG_INFO' "$KCFG" || true
 
       - name: 准备 ccache 缓存
         uses: actions/cache@v4
@@ -191,6 +208,12 @@ jobs:
             'CONFIG_CCACHE=y' \
             > .config
 
+          # ---- 内核 BTF（dae / mcfast 的 eBPF CO-RE 前提，正确入口在 .config）----
+          printf '%s\n' \
+            'CONFIG_KERNEL_DEBUG_INFO=y' \
+            'CONFIG_KERNEL_DEBUG_INFO_BTF=y' \
+            >> .config
+
           # ---- 透明代理内核侧 ----
           printf '%s\n' \
             'CONFIG_PACKAGE_kmod-nft-core=y' \
@@ -217,6 +240,35 @@ jobs:
             'CONFIG_PACKAGE_nftables-json=y' \
             'CONFIG_PACKAGE_ip-full=y' \
             >> .config
+
+          # ---- 分流管理界面（FlowProxy）----
+          printf '%s\n' \
+            'CONFIG_PACKAGE_luci-app-flowproxy=y' \
+            'CONFIG_PACKAGE_jsonfilter=y' \
+            'CONFIG_PACKAGE_iputils-arping=y' \
+            >> .config
+
+          # ---- mcfast：eBPF 组播入口快速转发 ----
+          printf '%s\n' \
+            'CONFIG_PACKAGE_mcfast=y' \
+            'CONFIG_PACKAGE_libbpf=y' \
+            >> .config
+
+          # ---- fwupdate：GitHub Releases 版本检测 + 在线升级 ----
+          printf '%s\n' \
+            'CONFIG_PACKAGE_fwupdate=y' \
+            'CONFIG_PACKAGE_luci-app-fwupdate=y' \
+            >> .config
+
+          # ---- LXC 容器（内核 cgroups/namespaces/overlayfs 在 ZWRT 已齐）----
+          printf '%s\n' \
+            'CONFIG_PACKAGE_lxc=y' \
+            'CONFIG_PACKAGE_luci-app-lxc=y' \
+            'CONFIG_PACKAGE_rpcd-mod-lxc=y' \
+            >> .config
+
+          # ---- AeroWRT 主题 ----
+          printf '%s\n' 'CONFIG_PACKAGE_luci-theme-aerowrt=y' >> .config
 
           # ---- Vantage 主题（源码编入镜像，刷机后不用再装 apk）----
           printf '%s\n' \
@@ -260,9 +312,14 @@ jobs:
             CONFIG_PACKAGE_kmod-inet-diag CONFIG_PACKAGE_kmod-netlink-diag \
             CONFIG_PACKAGE_luci-app-passwall CONFIG_PACKAGE_sing-box \
             CONFIG_PACKAGE_luci-app-prism \
+            CONFIG_PACKAGE_luci-app-flowproxy CONFIG_PACKAGE_mcfast \
+            CONFIG_PACKAGE_fwupdate CONFIG_PACKAGE_luci-app-fwupdate \
+            CONFIG_PACKAGE_lxc CONFIG_PACKAGE_luci-app-lxc \
+            CONFIG_PACKAGE_luci-theme-aerowrt \
             CONFIG_PACKAGE_luci-theme-vantage CONFIG_PACKAGE_luci-app-vantage \
             CONFIG_PACKAGE_luci-i18n-vantage-theme-zh-cn \
-            CONFIG_PACKAGE_zerotier CONFIG_PACKAGE_luci-app-zerotier; do
+            CONFIG_PACKAGE_zerotier CONFIG_PACKAGE_luci-app-zerotier \
+            CONFIG_KERNEL_DEBUG_INFO CONFIG_KERNEL_DEBUG_INFO_BTF; do
             if grep -q "^${sym}=y" .config; then
               echo "  OK   $sym"
             else
@@ -275,7 +332,7 @@ jobs:
           fi
           [ "$missing" -eq 0 ] || exit 1
 
-          grep -E 'CONFIG_TARGET_zte|DEVICE_|CCACHE|INITRAMFS' .config | head -40
+          grep -E 'CONFIG_TARGET_zte|DEVICE_|CCACHE|INITRAMFS|DEBUG_INFO_BTF' .config | head -40
 
       - name: 预置默认主题为 Vantage（首次启动生效）
         run: |
@@ -297,18 +354,69 @@ jobs:
       - name: 下载源码包
         run: make download -j8
 
-      - name: 编译（4 核）
+      - name: 编译（4 核，精简日志）
         shell: bash
         run: |
           set -o pipefail
-          make -j4 V=s 2>&1 | tee build.log
+          free -h
+          # 不加 V=s：默认输出已经会打出失败包与编译错误，日志小一个量级，页面不会被截断
+          make -j4 2>&1 | tee build.log
           rc=${PIPESTATUS[0]}
           if [ "$rc" -ne 0 ]; then
-            echo "::error::make 退出码 $rc，最后 200 行日志如下"
-            tail -n 200 build.log
+            echo "::error::make 退出码 $rc"
+            mkdir -p logs
+            {
+              echo "# build errors — run #${{ github.run_number }}"
+              echo
+              echo "时间: $(date -u '+%F %T')Z   机型: ${DEVICE}   提交: ${{ github.sha }}"
+              echo
+              echo "## 失败的包（make 的 Error 行）"
+              grep -a -E '\*\*\* \[.*\] Error [0-9]+' build.log | tail -n 60 || echo "(没抓到，看下面关键错误行)"
+              echo
+              echo "## 关键错误行"
+              grep -a -n -E '(Error [0-9]|error:|ERROR:|undefined reference|No rule to make target|Killed|Out of memory|No space left|cannot find -l|collect2|fatal error)' build.log \
+                | grep -a -v -E 'error\.o|Werror|errors\.h|Werror=' | tail -n 80 || echo "(无匹配)"
+              echo
+              echo "## 最后 80 行"
+              tail -n 80 build.log
+            } > logs/build-errors.txt
+
+            echo "==== 摘要 ===="
+            wc -l logs/build-errors.txt
+            sed -n '1,120p' logs/build-errors.txt
+
+            # 播报到注解面板（匿名可读）
+            grep -a -n -E '(Error [0-9]|error:|Error:|undefined reference|No rule to make target|Killed|No space left)' logs/build-errors.txt \
+              | grep -a -v -E 'error\.o|Werror' | head -n 20 | while IFS= read -r line; do
+                  line="${line//$'\r'/}"
+                  echo "::error::${line}"
+                done
+
+            {
+              echo '### 编译失败摘要（run #'"${{ github.run_number }}"'）'
+              echo '```'
+              tail -n 100 logs/build-errors.txt
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+
             exit "$rc"
           fi
           tail -n 40 build.log
+
+      - name: 失败时把错误摘要写回仓库（不登录也能看）
+        if: failure()
+        run: |
+          if [ ! -f logs/build-errors.txt ]; then
+            echo "::warning::没有生成 logs/build-errors.txt（可能失败在更早的步骤）"
+            exit 0
+          fi
+          git config user.name  "zwrt-bot"
+          git config user.email "zwrt-bot@users.noreply.github.com"
+          git add -f logs/build-errors.txt
+          git commit -m "chore: build log digest for run ${{ github.run_number }} [skip ci]" || echo "无变更"
+          git push origin "HEAD:${{ inputs.branch }}" \
+            || echo "::warning::回写失败：仓库 Settings -> Actions -> General -> Workflow permissions 改成 Read and write"
+          echo "回写完成，可访问：https://github.com/syngechen/ZWRT/blob/${{ inputs.branch }}/logs/build-errors.txt"
 
       - name: 检查产物
         run: |
@@ -316,7 +424,7 @@ jobs:
           find bin/targets -type f \( -name '*.bin' -o -name '*.itb' -o -name '*.img' \) \
             -printf '%p  %k KB\n' | sort
           echo "==== 包含的目标包 ===="
-          grep -E 'passwall|sing-box|prism|kmod-nft-tproxy|kmod-nft-socket|kmod-inet-diag|dae' \
+          grep -E 'passwall|sing-box|prism|flowproxy|mcfast|fwupdate|lxc|aerowrt|zerotier|kmod-nft-tproxy|kmod-inet-diag|dae' \
             bin/targets/zte/zx279133/*.manifest || true
           echo "==== sha256 ===="
           find bin/targets -type f \( -name '*.bin' -o -name '*.itb' \) -exec sha256sum {} \; || true
