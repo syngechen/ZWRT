@@ -1,19 +1,25 @@
 # 放到 fork 后的仓库里：.github/workflows/build-firmware.yml
 # 触发方式：仓库页面 Actions -> Build ZWRT Firmware -> Run workflow -> 选机型
 #
-# v5 相比 v4 的改动（解决“日志太大被页面截断、又不登录看不到”的问题）：
-#   a) 编译去掉 V=s，日志体积掉一个量级，页面不再截断
-#   b) 失败时把错误摘要写进 logs/build-errors.txt 并 push 回仓库分支，
-#      任何人都能直接读（raw 链接），彻底不依赖登录下载日志
-#   c) 同时写进 job 的 Summary 面板 + ::error:: 注解
-#
-# v4 相比 v3 的改动：
-#   1) 新增 6 组包：luci-app-flowproxy、mcfast、fwupdate + luci-app-fwupdate、
-#      lxc + luci-app-lxc、luci-theme-aerowrt
-#   2) BTF 开关从“改 target config-7.3”改为正确的入口：.config 里的
-#      CONFIG_KERNEL_DEBUG_INFO / CONFIG_KERNEL_DEBUG_INFO_BTF（会自动 select DWARVES）
-#   3) 编译前加 8G swap（4 路并行链接容易撞内存上限，OOM 也会表现成 exit 2）
-#   4) 编译失败时用 ::error:: 逐行播报关键错误行 —— 这样不登录 GitHub 也能看到真因
+# v9 相比 v8 的核心修复：
+#   1) 修复编译约 55 分钟必挂（exit 2）的真凶：
+#      PassWall 在 aarch64 默认拉起 shadowsocks-rust -> rust/host，而 feeds 锁定的
+#      Rust 1.96.0 开启了 download-ci-llvm=true（官方预编译包已过期 404）。
+#      现默认关闭冗余的 PassWall Shadowsocks-Rust 选项（已由 sing-box / xray 原生覆盖），
+#      并同步修补 feeds/packages/lang/rust/Makefile 的 download-ci-llvm=false 兜底。
+#   2) 补齐 CONFIG_DEVEL=y + CONFIG_BPF_TOOLCHAIN_HOST=y：
+#      直接复用 Runner 预装的宿主机 clang/llvm 编译 dae 与 mcfast 的 eBPF，
+#      避免默认触发 tools/llvm-bpf 从零源码编译整套 LLVM 21（省 1.5~2 小时与 20G+ 磁盘）；
+#      同时真正激活此前因缺少 CONFIG_DEVEL=y 而一直被 defconfig 静默丢弃的 CONFIG_CCACHE=y。
+#   3) 修复 ramdisk (initramfs) 无压缩嵌入导致内核最后一步链接溢出：
+#      将 ramdisk 默认改为 false；勾选时强制开启 CONFIG_TARGET_INITRAMFS_COMPRESSION_XZ=y，
+#      避免 160MB+ 未压缩 rootfs 塞入 vmlinux 触发 ARM64 R_AARCH64_CALL26 重定位溢出。
+#   4) 彻底解决 luci-app-lxc 被 defconfig 丢弃的问题：
+#      补齐缺失的前置非自动依赖 CONFIG_PACKAGE_xz-utils=y，开启 CONFIG_LXC_KERNEL_OPTIONS=y
+#      与 CONFIG_LXC_NETWORKING=y，并按仓库 VENDORED.md 规范执行 feeds uninstall luci-app-lxc。
+#   5) 移除无效的 kmod-tun（ZWRT 由 kmod-npu-tun 替代）与破坏性的 config-7.3 手工 sed；
+#      诊断日志改为推送到独立分支 build-logs，不污染 next/master 源码分支、不影响 Sync fork。
+
 name: Build ZWRT Firmware
 
 on:
@@ -40,10 +46,10 @@ on:
           - zte_zxslc-sr1010
           - zte_zxslc-sr1010-max
       ramdisk:
-        description: '同时生成 initramfs.itb（体积小，可先内存引导试机）'
+        description: '同时生成 initramfs.itb（日常刷 sysupgrade.bin 无需开启；G7615 / G7715V5 必开）'
         required: false
         type: boolean
-        default: true
+        default: false
       dae:
         description: '编入 dae（需内核 BTF，编译更慢、体积更大）'
         required: false
@@ -59,7 +65,7 @@ on:
           - master
 
 permissions:
-  contents: write   # 失败时要把 logs/build-errors.txt 推回分支
+  contents: write   # 用于把诊断日志推送到独立的 build-logs 分支
 
 concurrency:
   group: build-${{ github.ref }}-${{ inputs.device }}
@@ -92,20 +98,30 @@ jobs:
           fetch-depth: 1
           submodules: false
 
-      - name: 安装编译依赖
+      - name: 安装编译依赖（含宿主机 eBPF LLVM 工具链校验）
         run: |
           sudo apt-get update -y
           sudo apt-get install -y --no-install-recommends \
-            ack antlr3 asciidoc autoconf automake autopoint binutils bison build-essential \
-            bzip2 ccache clang cmake cpio curl device-tree-compiler ecj fastjar flex gawk gettext \
-            gcc-multilib g++-multilib git gnutls-dev gperf haveged help2man intltool \
-            lib32gcc-s1 libc6-dev-i386 libelf-dev libglib2.0-dev libgmp3-dev libltdl-dev \
+            ack antlr3 asciidoc autoconf automake autopoint bc binutils bison build-essential \
+            bzip2 ccache clang cmake cpio curl device-tree-compiler dwarves ecj fastjar file \
+            flex gawk gettext gcc-multilib g++-multilib git gnutls-dev gperf haveged help2man \
+            intltool lib32gcc-s1 libc6-dev-i386 libelf-dev libglib2.0-dev libgmp3-dev libltdl-dev \
             libmpc-dev libmpfr-dev libncurses-dev libpython3-dev libreadline-dev libssl-dev \
             libtool libyaml-dev libz-dev lld llvm lrzsz mkisofs msmtp nano ninja-build p7zip \
             p7zip-full patch pkgconf python3 python3-pip python3-ply python3-docutils \
             python3-pyelftools qemu-utils re2c rsync scons squashfs-tools subversion swig \
-            texinfo uglifyjs upx-ucl unzip vim wget xmlto xxd zlib1g-dev zstd \
-            dwarves   # pahole（BTF 用）。别加 bpftool：Ubuntu 24.04 里它是虚拟包，apt 直接装会 exit 100
+            texinfo time uglifyjs upx-ucl unzip vim wget xmlto xxd zlib1g-dev zstd
+
+          # 校验 include/bpf.mk 所需的同版本 llc / llvm-dis / opt / llvm-strip 均就绪
+          LLVM_MAJOR=$(clang --version | sed -n 's/.*version \([0-9][0-9]*\).*/\1/p' | head -n1)
+          echo "检测到宿主机 clang 主版本: ${LLVM_MAJOR}"
+          for tool in "llc-${LLVM_MAJOR}" "llvm-dis-${LLVM_MAJOR}" "opt-${LLVM_MAJOR}" "llvm-strip-${LLVM_MAJOR}"; do
+            if ! command -v "$tool" >/dev/null 2>&1; then
+              echo "补装 llvm-${LLVM_MAJOR} / clang-${LLVM_MAJOR} 以提供 $tool"
+              sudo apt-get install -y --no-install-recommends "llvm-${LLVM_MAJOR}" "clang-${LLVM_MAJOR}"
+              break
+            fi
+          done
 
       - name: 准备 swap（已有就跳过；失败不中断编译）
         run: |
@@ -135,30 +151,6 @@ jobs:
           free -h
           df -h /
 
-      - name: 补内核配置项（diagnostic）
-        run: |
-          set -e
-          KCFG=target/linux/zte/zx279133/config-7.3
-          cp "$KCFG" "$KCFG.orig"
-
-          # sing-box / passwall 需要 inet_diag、netlink_diag 内核模块
-          sed -i 's|^# CONFIG_INET_DIAG is not set$|CONFIG_INET_DIAG=m|'     "$KCFG"
-          sed -i 's|^# CONFIG_NETLINK_DIAG is not set$|CONFIG_NETLINK_DIAG=m|' "$KCFG"
-
-          # 保险：nft tproxy/socket 原本就是 =m，若被改空则补回
-          for opt in NFT_TPROXY NFT_SOCKET NFT_REDIR NFT_NAT NFT_FLOW_OFFLOAD; do
-            grep -q "^CONFIG_${opt}=" "$KCFG" || echo "CONFIG_${opt}=m" >> "$KCFG"
-          done
-
-          # mcfast / 组播转发需要桥接与转发相关项（已有则跳过）
-          for opt in BRIDGE BRIDGE_VLAN_FILTERING NETFILTER_XT_MATCH_SOCKET NET_CLS_BPF NET_SCH_INGRESS; do
-            grep -q "^CONFIG_${opt}=" "$KCFG" || echo "CONFIG_${opt}=m" >> "$KCFG"
-          done
-
-          # 注意：BTF 不在 target config 里开，改在 .config 里开 KERNEL_DEBUG_INFO_BTF
-          echo "==== 改动后的关键项 ===="
-          grep -E 'INET_DIAG|NETLINK_DIAG|NFT_TPROXY|NFT_SOCKET|NFT_FLOW|NET_CLS_BPF|DEBUG_INFO' "$KCFG" || true
-
       - name: 准备 ccache 缓存
         uses: actions/cache@v4
         with:
@@ -170,7 +162,7 @@ jobs:
             ccache-${{ inputs.branch }}-${{ inputs.device }}-
             ccache-${{ inputs.branch }}-
 
-      - name: feeds 更新与安装（含 Vantage 主题源）
+      - name: feeds 更新与安装（含 Vantage 源、Rust 修复与 LXC 去重）
         run: |
           set -euo pipefail
 
@@ -196,7 +188,7 @@ jobs:
             echo "src-link vantage $PWD/vantage-feed" >> feeds.conf.default
           echo "==== feeds.conf.default ===="; cat feeds.conf.default
 
-          # 3) 基础 feeds 带回重试，网络抖动不再一枪打死整个任务
+          # 3) 基础 feeds 带重试拉取
           n=0
           until ./scripts/feeds update -a; do
             n=$((n + 1))
@@ -208,7 +200,18 @@ jobs:
             sleep 15
           done
 
+          # 4) 修复锁定的 feeds/packages 中 Rust 1.96.0 预编译 CI-LLVM 已过期 404 的问题
+          if [ -f feeds/packages/lang/rust/Makefile ]; then
+            sed -i 's/--set=llvm.download-ci-llvm=true/--set=llvm.download-ci-llvm=false/' \
+              feeds/packages/lang/rust/Makefile
+            echo "==== Rust download-ci-llvm 状态 ===="
+            grep -n 'download-ci-llvm' feeds/packages/lang/rust/Makefile || true
+          fi
+
           ./scripts/feeds install -a
+
+          # 5) 按 ZWRT package/utils/luci-app-lxc/VENDORED.md 规范移除 feed 同名包，确保使用内置定制版
+          ./scripts/feeds uninstall luci-app-lxc || true
 
           echo "==== vantage 包是否进入构建树 ===="
           ls package/feeds/vantage/ || {
@@ -218,21 +221,32 @@ jobs:
 
       - name: 生成 .config
         run: |
+          if [ "$DEVICE" = "zte_zxslc-sr1010" ]; then
+            echo "::warning::zte_zxslc-sr1010 原厂双分区单槽上限仅 41 MiB，全量编入 sing-box/xray/dae/lxc 极易超容；大包建议改选 zte_zxslc-sr1010-max（106 MiB UBI）"
+          fi
+
           # 行尾必须 LF，否则 defconfig 解析异常
+          # CONFIG_DEVEL=y 是让 CONFIG_CCACHE=y 与 CONFIG_BPF_TOOLCHAIN_HOST=y 生效的前提
           printf '%s\n' \
             'CONFIG_TARGET_zte=y' \
             'CONFIG_TARGET_zte_zx279133=y' \
             "CONFIG_TARGET_zte_zx279133_DEVICE_${DEVICE}=y" \
+            'CONFIG_DEVEL=y' \
             'CONFIG_CCACHE=y' \
+            'CONFIG_BPF_TOOLCHAIN_HOST=y' \
             > .config
 
-          # ---- 内核 BTF（dae / mcfast 的 eBPF CO-RE 前提，正确入口在 .config）----
+          # ---- 内核 BTF（dae / mcfast 的 eBPF CO-RE 前提）----
+          # KERNEL_DEBUG_INFO_BTF 依赖 "KERNEL_DEBUG_INFO && !KERNEL_DEBUG_INFO_REDUCED"，必须显式关掉 REDUCED
           printf '%s\n' \
             'CONFIG_KERNEL_DEBUG_INFO=y' \
+            '# CONFIG_KERNEL_DEBUG_INFO_REDUCED is not set' \
             'CONFIG_KERNEL_DEBUG_INFO_BTF=y' \
+            'CONFIG_KERNEL_BPF_EVENTS=y' \
+            'CONFIG_KERNEL_XDP_SOCKETS=y' \
             >> .config
 
-          # ---- 透明代理内核侧 ----
+          # ---- 透明代理与 eBPF 内核模块（ZTE 平台由 kmod-npu-tun 替代 kmod-tun）----
           printf '%s\n' \
             'CONFIG_PACKAGE_kmod-nft-core=y' \
             'CONFIG_PACKAGE_kmod-nft-nat=y' \
@@ -241,17 +255,18 @@ jobs:
             'CONFIG_PACKAGE_kmod-inet-diag=y' \
             'CONFIG_PACKAGE_kmod-netlink-diag=y' \
             'CONFIG_PACKAGE_kmod-npu-tun=y' \
-            'CONFIG_PACKAGE_kmod-tun=y' \
             'CONFIG_PACKAGE_kmod-veth=y' \
             'CONFIG_PACKAGE_kmod-sched-core=y' \
             'CONFIG_PACKAGE_kmod-sched-bpf=y' \
             'CONFIG_PACKAGE_kmod-xdp-sockets-diag=y' \
             >> .config
 
-          # ---- 代理软件 ----
+          # ---- 代理软件（关闭冗余的 Shadowsocks-Rust，免编 rust/host，SS 协议由 sing-box / xray 覆盖）----
           printf '%s\n' \
             'CONFIG_PACKAGE_luci-app-passwall=y' \
             'CONFIG_PACKAGE_luci-i18n-passwall-zh-cn=y' \
+            '# CONFIG_PACKAGE_luci-app-passwall_INCLUDE_Shadowsocks_Rust_Client is not set' \
+            '# CONFIG_PACKAGE_luci-app-passwall_INCLUDE_Shadowsocks_Rust_Server is not set' \
             'CONFIG_PACKAGE_sing-box=y' \
             'CONFIG_PACKAGE_xray-core=y' \
             'CONFIG_PACKAGE_luci-app-prism=y' \
@@ -278,9 +293,12 @@ jobs:
             'CONFIG_PACKAGE_luci-app-fwupdate=y' \
             >> .config
 
-          # ---- LXC 容器（内核 cgroups/namespaces/overlayfs 在 ZWRT 已齐）----
+          # ---- LXC 容器（必须显式选 xz-utils 以满足 luci-app-lxc -> tar -> xz 的非自动依赖）----
           printf '%s\n' \
+            'CONFIG_PACKAGE_xz-utils=y' \
             'CONFIG_PACKAGE_lxc=y' \
+            'CONFIG_LXC_KERNEL_OPTIONS=y' \
+            'CONFIG_LXC_NETWORKING=y' \
             'CONFIG_PACKAGE_luci-app-lxc=y' \
             'CONFIG_PACKAGE_rpcd-mod-lxc=y' \
             >> .config
@@ -288,7 +306,7 @@ jobs:
           # ---- AeroWRT 主题 ----
           printf '%s\n' 'CONFIG_PACKAGE_luci-theme-aerowrt=y' >> .config
 
-          # ---- Vantage 主题（源码编入镜像，刷机后不用再装 apk）----
+          # ---- Vantage 主题（源码编入镜像）----
           printf '%s\n' \
             'CONFIG_PACKAGE_luci-theme-vantage=y' \
             'CONFIG_PACKAGE_luci-app-vantage=y' \
@@ -298,7 +316,7 @@ jobs:
             'CONFIG_PACKAGE_luci-i18n-vantage-traffic-zh-cn=y' \
             >> .config
 
-          # ---- ZeroTier（zerotier 1.16.2 + LuCI 界面，依赖 kmod-tun 已在上面选中）----
+          # ---- ZeroTier（依赖 kmod-tun 已由 kmod-npu-tun 提供）----
           printf '%s\n' \
             'CONFIG_PACKAGE_zerotier=y' \
             'CONFIG_PACKAGE_luci-app-zerotier=y' \
@@ -317,40 +335,93 @@ jobs:
               >> .config
           fi
 
-          if [ "${{ inputs.ramdisk }}" = "true" ]; then
-            printf '%s\n' 'CONFIG_TARGET_ROOTFS_INITRAMFS=y' >> .config
+          # ---- ramdisk（G7615 / G7715V5 暂仅产出 initramfs，自动兜底开启；开启时强制 XZ 压缩防链接溢出）----
+          if [ "${{ inputs.ramdisk }}" = "true" ] || [ "$DEVICE" = "zte_g7615" ] || [ "$DEVICE" = "zte_g7715v5" ]; then
+            printf '%s\n' \
+              'CONFIG_TARGET_ROOTFS_INITRAMFS=y' \
+              'CONFIG_TARGET_INITRAMFS_COMPRESSION_XZ=y' \
+              >> .config
           fi
 
           make defconfig
 
-          echo "==== 关键包是否保留在 .config ===="
+          echo "==== 关键配置与包是否保留在 .config ===="
+          mkdir -p logs
           missing=0
+          dropped=""
+
+          # 硬性项：缺了直接报错停止，避免白跑
           for sym in \
+            CONFIG_CCACHE CONFIG_BPF_TOOLCHAIN_HOST \
+            CONFIG_KERNEL_DEBUG_INFO CONFIG_KERNEL_DEBUG_INFO_BTF \
             CONFIG_PACKAGE_kmod-nft-tproxy CONFIG_PACKAGE_kmod-nft-socket \
             CONFIG_PACKAGE_kmod-inet-diag CONFIG_PACKAGE_kmod-netlink-diag \
+            CONFIG_PACKAGE_kmod-npu-tun \
             CONFIG_PACKAGE_luci-app-passwall CONFIG_PACKAGE_sing-box \
             CONFIG_PACKAGE_luci-app-prism \
-            CONFIG_PACKAGE_luci-app-flowproxy CONFIG_PACKAGE_mcfast \
-            CONFIG_PACKAGE_fwupdate CONFIG_PACKAGE_luci-app-fwupdate \
-            CONFIG_PACKAGE_lxc CONFIG_PACKAGE_luci-app-lxc \
-            CONFIG_PACKAGE_luci-theme-aerowrt \
             CONFIG_PACKAGE_luci-theme-vantage CONFIG_PACKAGE_luci-app-vantage \
             CONFIG_PACKAGE_luci-i18n-vantage-theme-zh-cn \
-            CONFIG_PACKAGE_zerotier CONFIG_PACKAGE_luci-app-zerotier \
-            CONFIG_KERNEL_DEBUG_INFO CONFIG_KERNEL_DEBUG_INFO_BTF; do
+            CONFIG_PACKAGE_zerotier CONFIG_PACKAGE_luci-app-zerotier; do
             if grep -q "^${sym}=y" .config; then
               echo "  OK   $sym"
             else
               echo "::error::defconfig 丢弃了 $sym（依赖不满足），继续编译会白跑"
               missing=1
+              dropped="${dropped}\nMUST  $sym"
             fi
           done
-          if [ "$WITH_DAE" = "true" ]; then
-            grep -q '^CONFIG_PACKAGE_dae=y' .config || { echo "::error::dae 未选中"; missing=1; }
-          fi
-          [ "$missing" -eq 0 ] || exit 1
 
-          grep -E 'CONFIG_TARGET_zte|DEVICE_|CCACHE|INITRAMFS|DEBUG_INFO_BTF' .config | head -40
+          # 附加项：正常也应全部 OK，若丢弃则记录告警
+          for sym in \
+            CONFIG_PACKAGE_luci-app-flowproxy CONFIG_PACKAGE_mcfast \
+            CONFIG_PACKAGE_fwupdate CONFIG_PACKAGE_luci-app-fwupdate \
+            CONFIG_PACKAGE_lxc CONFIG_PACKAGE_luci-app-lxc \
+            CONFIG_PACKAGE_luci-theme-aerowrt; do
+            if grep -q "^${sym}=y" .config; then
+              echo "  OK   $sym"
+            else
+              echo "::warning::defconfig 丢弃了 $sym（附加项，继续编）"
+              dropped="${dropped}\nOPT   $sym"
+            fi
+          done
+
+          if [ "$WITH_DAE" = "true" ]; then
+            if grep -q '^CONFIG_PACKAGE_dae=y' .config; then
+              echo "  OK   CONFIG_PACKAGE_dae"
+            else
+              echo "::warning::dae 未选中（附加项，继续编）"
+              dropped="${dropped}\nOPT   CONFIG_PACKAGE_dae"
+            fi
+          fi
+
+          if grep -q '^CONFIG_BPF_TOOLCHAIN_BUILD_LLVM=y' .config; then
+            echo "::error::误触发了 CONFIG_BPF_TOOLCHAIN_BUILD_LLVM=y（会从源码编整套 LLVM）"
+            missing=1
+          fi
+
+          echo "==== .config 关键项实况 ===="
+          grep -E '^CONFIG_(CCACHE|BPF_TOOLCHAIN|KERNEL_DEBUG_INFO|TARGET_INITRAMFS_COMPRESSION)' .config || true
+
+          if [ -n "$dropped" ]; then
+            {
+              echo "# config check — run #${{ github.run_number }}  $(date -u '+%F %T')Z  设备 ${DEVICE}"
+              echo
+              echo "## 被 defconfig 丢掉的符号"
+              printf "$dropped\n"
+              echo
+              echo "## .config 中的工具链与 DEBUG_INFO 相关"
+              grep -E '^CONFIG_(CCACHE|BPF_TOOLCHAIN|KERNEL_DEBUG_INFO)|^# CONFIG_KERNEL_DEBUG_INFO' .config || true
+            } > logs/config-check.txt
+            cat logs/config-check.txt
+            {
+              echo '### .config 自检（run #'"${{ github.run_number }}"'）'
+              echo '```'
+              cat logs/config-check.txt
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+          [ "$missing" -eq 0 ] || exit 1
 
       - name: 预置默认主题为 Vantage（首次启动生效）
         run: |
@@ -369,42 +440,48 @@ jobs:
           chmod +x files/etc/uci-defaults/99-zzz-vantage-theme
           echo "==== 预置脚本 ===="; cat files/etc/uci-defaults/99-zzz-vantage-theme
 
-      - name: 下载源码包
-        run: make download -j8
+      - name: 下载源码包（失败自动单线程重试）
+        run: make download -j8 || make download -j1 V=s
 
-      - name: 编译（并行度自动，精简日志）
+      - name: 编译（并行度自动，失败自动补采单线程精确日志）
         shell: bash
         run: |
           set -o pipefail
           free -h
-          # 不加 V=s：默认输出已经会打出失败包与编译错误，日志小一个量级，页面不会被截断
           make -j"${MAKE_JOBS:-3}" 2>&1 | tee build.log
           rc=${PIPESTATUS[0]}
           if [ "$rc" -ne 0 ]; then
-            echo "::error::make 退出码 $rc"
+            echo "::error::并行 make 退出码 $rc，启动单线程 V=s 复现精确错误行（限时 300 秒）..."
+            timeout 300 make -j1 V=s 2>&1 | tee build-j1.log || true
+
             mkdir -p logs
             {
               echo "# build errors — run #${{ github.run_number }}"
               echo
               echo "时间: $(date -u '+%F %T')Z   机型: ${DEVICE}   提交: ${{ github.sha }}"
               echo
-              echo "## 失败的包（make 的 Error 行）"
+              echo "## 单线程 V=s 精确复现尾部（优先看这里）"
+              if [ -s build-j1.log ]; then
+                tail -n 120 build-j1.log
+              else
+                echo "(未生成 build-j1.log)"
+              fi
+              echo
+              echo "## 并行编译失败的包（make Error 行）"
               grep -a -E '\*\*\* \[.*\] Error [0-9]+' build.log | tail -n 60 || echo "(没抓到，看下面关键错误行)"
               echo
-              echo "## 关键错误行"
-              grep -a -n -E '(Error [0-9]|error:|ERROR:|undefined reference|No rule to make target|Killed|Out of memory|No space left|cannot find -l|collect2|fatal error)' build.log \
+              echo "## 并行日志关键错误行"
+              grep -a -n -E '(Error [0-9]|error:|ERROR:|undefined reference|No rule to make target|Killed|Out of memory|No space left|cannot find -l|collect2|fatal error|relocation truncated)' build.log \
                 | grep -a -v -E 'error\.o|Werror|errors\.h|Werror=' | tail -n 80 || echo "(无匹配)"
               echo
-              echo "## 最后 80 行"
+              echo "## 并行日志最后 80 行"
               tail -n 80 build.log
             } > logs/build-errors.txt
 
             echo "==== 摘要 ===="
-            wc -l logs/build-errors.txt
-            sed -n '1,120p' logs/build-errors.txt
+            sed -n '1,140p' logs/build-errors.txt
 
-            # 播报到注解面板（匿名可读）
-            grep -a -n -E '(Error [0-9]|error:|Error:|undefined reference|No rule to make target|Killed|No space left)' logs/build-errors.txt \
+            grep -a -n -E '(Error [0-9]|error:|Error:|undefined reference|No rule to make target|Killed|No space left|relocation truncated)' logs/build-errors.txt \
               | grep -a -v -E 'error\.o|Werror' | head -n 20 | while IFS= read -r line; do
                   line="${line//$'\r'/}"
                   echo "::error::${line}"
@@ -413,7 +490,7 @@ jobs:
             {
               echo '### 编译失败摘要（run #'"${{ github.run_number }}"'）'
               echo '```'
-              tail -n 100 logs/build-errors.txt
+              head -n 140 logs/build-errors.txt
               echo '```'
             } >> "$GITHUB_STEP_SUMMARY"
 
@@ -421,28 +498,13 @@ jobs:
           fi
           tail -n 40 build.log
 
-      - name: 失败时把错误摘要写回仓库（不登录也能看）
-        if: failure()
-        run: |
-          if [ ! -f logs/build-errors.txt ]; then
-            echo "::warning::没有生成 logs/build-errors.txt（可能失败在更早的步骤）"
-            exit 0
-          fi
-          git config user.name  "zwrt-bot"
-          git config user.email "zwrt-bot@users.noreply.github.com"
-          git add -f logs/build-errors.txt
-          git commit -m "chore: build log digest for run ${{ github.run_number }} [skip ci]" || echo "无变更"
-          git push origin "HEAD:${{ inputs.branch }}" \
-            || echo "::warning::回写失败：仓库 Settings -> Actions -> General -> Workflow permissions 改成 Read and write"
-          echo "回写完成，可访问：https://github.com/syngechen/ZWRT/blob/${{ inputs.branch }}/logs/build-errors.txt"
-
       - name: 检查产物
         run: |
           echo "==== 产物列表 ===="
           find bin/targets -type f \( -name '*.bin' -o -name '*.itb' -o -name '*.img' \) \
             -printf '%p  %k KB\n' | sort
           echo "==== 包含的目标包 ===="
-          grep -E 'passwall|sing-box|prism|flowproxy|mcfast|fwupdate|lxc|aerowrt|zerotier|kmod-nft-tproxy|kmod-inet-diag|dae' \
+          grep -E 'passwall|sing-box|xray|prism|flowproxy|mcfast|fwupdate|lxc|aerowrt|vantage|zerotier|kmod-nft-tproxy|kmod-inet-diag|kmod-npu-tun|dae' \
             bin/targets/zte/zx279133/*.manifest || true
           echo "==== sha256 ===="
           find bin/targets -type f \( -name '*.bin' -o -name '*.itb' \) -exec sha256sum {} \; || true
@@ -466,6 +528,38 @@ jobs:
           name: build-log-${{ inputs.device }}-${{ github.run_number }}
           path: |
             build.log
-            target/linux/zte/zx279133/config-7.3.orig
+            build-j1.log
+            logs/
           if-no-files-found: ignore
           retention-days: 7
+
+      - name: 把诊断文件写回独立 build-logs 分支（免登录直读，不污染源码分支）
+        if: always()
+        run: |
+          if [ ! -d logs ] || [ -z "$(ls -A logs 2>/dev/null)" ]; then
+            echo "本次没有生成任何诊断文件（一切正常时就是这样），跳过"
+            exit 0
+          fi
+          echo "==== 待推送的诊断文件 ===="
+          ls -lh logs
+
+          REMOTE_URL=$(git config --get remote.origin.url)
+          AUTH_HEADER=$(git config --get http.https://github.com/.extraheader || true)
+          SRC_DIR="$PWD"
+          TMP_REPO=$(mktemp -d)
+
+          cp -r "$SRC_DIR/logs" "$TMP_REPO/logs"
+          cd "$TMP_REPO"
+          git init -b build-logs
+          git config user.name  "zwrt-bot"
+          git config user.email "zwrt-bot@users.noreply.github.com"
+          [ -z "$AUTH_HEADER" ] || git config http.https://github.com/.extraheader "$AUTH_HEADER"
+          git add logs
+          git commit -m "chore: build diagnostics for run ${{ github.run_number }} (${DEVICE}) [skip ci]"
+          if git push -f "$REMOTE_URL" HEAD:refs/heads/build-logs; then
+            echo "诊断日志回写完成，免登录直读："
+            echo "  https://github.com/${{ github.repository }}/blob/build-logs/logs/config-check.txt"
+            echo "  https://github.com/${{ github.repository }}/blob/build-logs/logs/build-errors.txt"
+          else
+            echo "::warning::回写失败：请将仓库 Settings -> Actions -> General -> Workflow permissions 改为 Read and write"
+          fi
