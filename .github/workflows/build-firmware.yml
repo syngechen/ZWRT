@@ -105,7 +105,7 @@ jobs:
             p7zip-full patch pkgconf python3 python3-pip python3-ply python3-docutils \
             python3-pyelftools qemu-utils re2c rsync scons squashfs-tools subversion swig \
             texinfo uglifyjs upx-ucl unzip vim wget xmlto xxd zlib1g-dev zstd \
-            dwarves bpftool   # pahole / bpftool：BTF 与 eBPF 编译用
+            dwarves   # pahole（BTF 用）。别加 bpftool：Ubuntu 24.04 里它是虚拟包，apt 直接装会 exit 100
 
       - name: 加 8G swap（防并行链接 OOM）
         run: |
