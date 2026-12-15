@@ -137,17 +137,49 @@ jobs:
 
       - name: feeds 更新与安装（含 Vantage 主题源）
         run: |
-          # Vantage 仓库是标准 LuCI feed 结构（luci-theme-vantage / luci-app-vantage /
-          # luci-app-vantage-traffic …），直接用 src-git 挂进来，固定到 v1.3.8 tag
-          grep -q '^src-git vantage' feeds.conf.default || \
-            echo 'src-git vantage https://github.com/anothaDev/luci-theme-vantage.git^v1.3.8' \
-              >> feeds.conf.default
+          set -euo pipefail
+
+          # 1) Vantage 单独 clone（带重试），不依赖 feeds 脚本对 ^tag 的解析
+          rm -rf vantage-feed
+          ok=0
+          for i in 1 2 3; do
+            if GIT_TERMINAL_PROMPT=0 git clone --depth 1 --branch v1.3.8 \
+                 https://github.com/anothaDev/luci-theme-vantage.git vantage-feed; then
+              ok=1; break
+            fi
+            echo "::warning::vantage 克隆第 $i 次失败，8 秒后重试"
+            sleep 8
+          done
+          if [ "$ok" != "1" ]; then
+            echo "::error::vantage 仓库克隆失败，runner 到 github 不通（重跑一次通常就好）"
+            exit 1
+          fi
+          echo "==== vantage 仓库内容 ===="; ls vantage-feed
+
+          # 2) 以本地目录形式挂成 feed，后面 feeds install 直接从磁盘读，不再联网
+          grep -q '^src-link vantage' feeds.conf.default || \
+            echo "src-link vantage $PWD/vantage-feed" >> feeds.conf.default
           echo "==== feeds.conf.default ===="; cat feeds.conf.default
-          ./scripts/feeds update -a
+
+          # 3) 基础 feeds 带回重试，网络抖动不再一枪打死整个任务
+          n=0
+          until ./scripts/feeds update -a; do
+            n=$((n + 1))
+            echo "::warning::feeds update 第 ${n} 次失败"
+            if [ "$n" -ge 3 ]; then
+              echo "::error::feeds update 连续 3 次失败，看上面 git 的具体报错"
+              exit 1
+            fi
+            sleep 15
+          done
+
           ./scripts/feeds install -a
-          echo "==== vantage 相关包是否已安装进构建树 ===="
-          ls -d feeds/vantage/*/ 2>/dev/null || true
-          ls package/feeds/vantage/ 2>/dev/null || true
+
+          echo "==== vantage 包是否进入构建树 ===="
+          ls package/feeds/vantage/ || {
+            echo "::error::vantage 的包没有安装进 package/feeds，feeds install 有问题"
+            exit 1
+          }
 
       - name: 生成 .config
         run: |
