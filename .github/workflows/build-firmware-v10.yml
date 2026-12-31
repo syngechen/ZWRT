@@ -1,0 +1,877 @@
+# 放到 fork 后的仓库里：.github/workflows/build-firmware.yml
+# 触发方式：仓库页面 Actions -> Build ZWRT Firmware -> Run workflow -> 直接点绿色 Run workflow
+#
+# v10 完整功能（双机并行编译 + 自动发布 Release + 无缝对接 ZWRT 内置 fwupdate 在线升级）：
+#   1) 默认一键同时并行编译 zte_f7005mv3 与 zte_g7615（G7615 V1）两台机器（strategy.matrix），
+#      总耗时等于单机耗时，共用同一套自定义插件集，同时各自保留纯净的板级驱动（G7615 V1 自动保留
+#      MT7916 Wi-Fi 6 + 0-CPU WOE + zte-wlan-caldata + EasyMesh）。
+#   2) 编译全部成功后自动汇总创建 GitHub Release，并与 ZWRT 内置 fwupdate / luci-app-fwupdate 严格对齐：
+#      - 检出完整 Git 历史（fetch-depth: 0），按上游 scripts/getver.sh 基准提交生成严格单调递增的
+#        DISTRIB_REVISION（如 r38125-cc74e99c81）写入顶层 version，杜绝浅克隆变成 r0 导致无法识别新版本；
+#      - 预置 uci-defaults 自动将路由器内 /etc/config/fwupdate 的 repo 从上游默认 cnjn/immortalwrt
+#        改为你自己的 GitHub 仓库（${{ github.repository }}），保留用户在网页端自设的 mirror / proxy；
+#      - 自动将发布的固件重命名为 fwupdate.uc 正则要求的 *-<DISTRIB_REVISION>.bin 格式
+#        （例如 zwrt-zte-zx279133-zte_f7005mv3-squashfs-sysupgrade-r38125-cc74e99c81.bin 与
+#        zwrt-zte-zx279132-zte_g7615-squashfs-sysupgrade-r38125-cc74e99c81.bin），正式发布（非草稿、
+#        非 Pre-release），由 GitHub 自动生成资产 sha256 digest 供路由器端校验。
+#   3) 完整保留 v9 的全部构建修复（PassWall 关闭冗余 Shadowsocks-Rust + Rust 1.96.0 CI-LLVM 404 兜底、
+#      CONFIG_DEVEL=y + 宿主机 LLVM 编译 eBPF + 激活 ccache、initramfs 强制 XZ 压缩防溢出、
+#      xz-utils + 内置 luci-app-lxc 去重、Syzygy 12M/104M 分区防超容校验、并发安全 build-logs 日志分支）。
+
+name: Build ZWRT Firmware
+
+on:
+  workflow_dispatch:
+    inputs:
+      device:
+        description: '目标机型（默认同时并行编译 F7005MV3 + G7615 V1 两台机器）'
+        required: true
+        default: 'zte_f7005mv3+zte_g7615'
+        type: choice
+        options:
+          - zte_f7005mv3+zte_g7615
+          - zte_f7005mv3+zte_g7615a
+          - zte_f7005mv3
+          - zte_g7615
+          - zte_g7615a
+          - zte_g7615av5
+          - zte_g7615v2
+          - zte_f7005tv3
+          - zte_f7015uv3b
+          - zte_f7615mv3
+          - zte_f7615mv30
+          - zte_f7615uv3b
+          - zte_g7715v5
+          - zte_g7716v6
+          - cmdc_hx5-fm1pro
+          - star_sg350h
+          - cmdc_hx5-9salite
+          - skyworth_sk-d849n-cu
+          - skyworth_sk-d849n-cm
+          - skyworth_sk-d840n
+          - zte_zxslc-sr1010
+          - zte_zxslc-sr1010-max
+      custom_devices:
+        description: '自定义多机型同时编译（可选，用空格/加号/逗号分隔，留空则按上方下拉框执行）'
+        required: false
+        type: string
+        default: ''
+      publish_release:
+        description: '编译成功后自动发布 GitHub Release（供路由器 fwupdate 在线检测与一键更新）'
+        required: false
+        type: boolean
+        default: true
+      ramdisk:
+        description: '同时生成 initramfs.itb（直刷/升级 sysupgrade.bin 无需开启；首次原厂 U-Boot TFTP 内存试机可勾选）'
+        required: false
+        type: boolean
+        default: false
+      dae:
+        description: '编入 dae（需内核 BTF，编译更慢、内核体积更大）'
+        required: false
+        type: boolean
+        default: true
+      branch:
+        description: '源码分支'
+        required: true
+        default: 'next'
+        type: choice
+        options:
+          - next
+          - master
+
+permissions:
+  contents: write   # 用于自动创建 GitHub Release 发布固件，以及推送失败诊断日志到 build-logs 分支
+
+concurrency:
+  group: build-${{ github.ref }}-${{ inputs.device }}-${{ inputs.custom_devices }}
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    name: 解析编译机型列表
+    runs-on: ubuntu-24.04
+    outputs:
+      devices: ${{ steps.parse.outputs.devices }}
+    steps:
+      - name: 生成并行编译矩阵
+        id: parse
+        env:
+          INPUT_DEVICE: ${{ inputs.device }}
+          INPUT_CUSTOM: ${{ inputs.custom_devices }}
+        run: |
+          JSON=$(python3 - <<'PY'
+          import json, os, re
+          raw = os.environ.get("INPUT_CUSTOM", "").strip() or os.environ.get("INPUT_DEVICE", "").strip()
+          items = [x for x in re.split(r'[+,\s]+', raw) if x]
+          seen = []
+          for x in items:
+              if not re.fullmatch(r'[A-Za-z0-9._-]+', x):
+                  raise SystemExit(f"非法机型名: {x}")
+              if x not in seen:
+                  seen.append(x)
+          if not seen:
+              raise SystemExit("未指定任何机型")
+          print(json.dumps(seen))
+          PY
+          )
+          echo "本次同时并行编译的机型: $JSON"
+          echo "devices=$JSON" >> "$GITHUB_OUTPUT"
+
+  build:
+    name: Build ${{ matrix.device }}
+    needs: prepare
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix:
+        device: ${{ fromJson(needs.prepare.outputs.devices) }}
+    env:
+      DEVICE: ${{ matrix.device }}
+      WITH_DAE: ${{ inputs.dae }}
+    steps:
+      - name: 清理 runner 预装软件腾磁盘
+        run: |
+          echo "--- 清理前 ---"; df -h /
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+                      /opt/hostedtoolcache/CodeQL /usr/local/share/boost \
+                      /opt/az /usr/lib/google-cloud-sdk /usr/local/lib/node_modules
+          sudo docker image prune -af || true
+          sudo apt-get clean
+          echo "--- 清理后 ---"; df -h /
+          echo "--- 内存 ---"; free -h
+
+      - name: 检出源码（完整提交历史，供 fwupdate 计算递增版本号）
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.branch }}
+          fetch-depth: 0
+          submodules: false
+
+      - name: 生成递增固件版本号（与 fwupdate 版本比对规则严格一致）
+        run: |
+          # 与上游 scripts/getver.sh 使用相同的基准提交计算总提交数 r<count>-<short_sha>
+          # 若用浅克隆（fetch-depth: 1）会导致所有固件都是 r0，fwupdate 永远无法识别新版本
+          REBOOT="ee53a240ac902dc83209008a2671e7fdcf55957a"
+          if git merge-base --is-ancestor "$REBOOT" HEAD 2>/dev/null; then
+            REV_COUNT=$(git rev-list "${REBOOT}..HEAD" | wc -l | awk '{print $1}')
+          else
+            REV_COUNT=$(git rev-list --count HEAD)
+          fi
+          REV_HASH=$(git rev-parse --short=10 HEAD)
+          FW_REV="r${REV_COUNT}-${REV_HASH}"
+
+          # 写入顶层 version 文件，确保镜像内 /etc/openwrt_release 的 DISTRIB_REVISION 与发布文件名完全一致
+          echo "$FW_REV" > version
+          echo "FW_REV=${FW_REV}" >> "$GITHUB_ENV"
+          echo "计算得到固件版本号 DISTRIB_REVISION: ${FW_REV} (getver 实测: $(./scripts/getver.sh))"
+
+      - name: 安装编译依赖（含宿主机 eBPF LLVM 工具链校验）
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y --no-install-recommends \
+            ack antlr3 asciidoc autoconf automake autopoint bc binutils bison build-essential \
+            bzip2 ccache clang cmake cpio curl device-tree-compiler dwarves ecj fastjar file \
+            flex gawk gettext gcc-multilib g++-multilib git gnutls-dev gperf haveged help2man \
+            intltool lib32gcc-s1 libc6-dev-i386 libelf-dev libglib2.0-dev libgmp3-dev libltdl-dev \
+            libmpc-dev libmpfr-dev libncurses-dev libpython3-dev libreadline-dev libssl-dev \
+            libtool libyaml-dev libz-dev lld llvm lrzsz mkisofs msmtp nano ninja-build p7zip \
+            p7zip-full patch pkgconf python3 python3-pip python3-ply python3-docutils \
+            python3-pyelftools qemu-utils re2c rsync scons squashfs-tools subversion swig \
+            texinfo time uglifyjs upx-ucl unzip vim wget xmlto xxd zlib1g-dev zstd
+
+          # 校验 include/bpf.mk 所需的同版本 llc / llvm-dis / opt / llvm-strip 均就绪
+          LLVM_MAJOR=$(clang --version | sed -n 's/.*version \([0-9][0-9]*\).*/\1/p' | head -n1)
+          echo "检测到宿主机 clang 主版本: ${LLVM_MAJOR}"
+          for tool in "llc-${LLVM_MAJOR}" "llvm-dis-${LLVM_MAJOR}" "opt-${LLVM_MAJOR}" "llvm-strip-${LLVM_MAJOR}"; do
+            if ! command -v "$tool" >/dev/null 2>&1; then
+              echo "补装 llvm-${LLVM_MAJOR} / clang-${LLVM_MAJOR} 以提供 $tool"
+              sudo apt-get install -y --no-install-recommends "llvm-${LLVM_MAJOR}" "clang-${LLVM_MAJOR}"
+              break
+            fi
+          done
+
+      - name: 准备 swap（已有就跳过；失败不中断编译）
+        run: |
+          echo "=== 当前 swap ==="
+          swapon --show || true
+          free -h
+          if swapon --show 2>/dev/null | grep -q .; then
+            echo "runner 已有 swap，跳过创建"
+          else
+            sudo swapoff /swapfile 2>/dev/null || true
+            sudo rm -f /swapfile 2>/dev/null || true
+            (sudo fallocate -l 8G /swapfile || sudo dd if=/dev/zero of=/swapfile bs=1M count=8192 status=none) \
+              || echo "::warning::分配 swapfile 失败"
+            sudo chmod 600 /swapfile 2>/dev/null || true
+            sudo mkswap /swapfile || true
+            sudo swapon /swapfile || echo "::warning::swapon 被拒（部分 runner 不允许），继续但不加 swap"
+          fi
+          if swapon --show 2>/dev/null | grep -q .; then
+            echo 'MAKE_JOBS=4' >> "$GITHUB_ENV"
+            echo "有 swap：并行度 -j4"
+          else
+            echo 'MAKE_JOBS=3' >> "$GITHUB_ENV"
+            echo "::warning::没有可用 swap，并行度降为 -j3 以降低 OOM 风险"
+          fi
+          echo "=== 结果 ==="
+          swapon --show || true
+          free -h
+          df -h /
+
+      - name: 准备 ccache 缓存
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.ccache
+            .ccache
+          key: ccache-${{ inputs.branch }}-${{ matrix.device }}-${{ github.sha }}
+          restore-keys: |
+            ccache-${{ inputs.branch }}-${{ matrix.device }}-
+            ccache-${{ inputs.branch }}-
+
+      - name: feeds 更新与安装（含 Vantage 源、Rust 修复与 LXC 去重）
+        run: |
+          set -euo pipefail
+
+          # 1) Vantage 单独 clone（带重试），不依赖 feeds 脚本对 ^tag 的解析
+          rm -rf vantage-feed
+          ok=0
+          for i in 1 2 3; do
+            if GIT_TERMINAL_PROMPT=0 git clone --depth 1 --branch v1.3.8 \
+                 https://github.com/anothaDev/luci-theme-vantage.git vantage-feed; then
+              ok=1; break
+            fi
+            echo "::warning::vantage 克隆第 $i 次失败，8 秒后重试"
+            sleep 8
+          done
+          if [ "$ok" != "1" ]; then
+            echo "::error::vantage 仓库克隆失败，runner 到 github 不通（重跑一次通常就好）"
+            exit 1
+          fi
+          echo "==== vantage 仓库内容 ===="; ls vantage-feed
+
+          # 2) 以本地目录形式挂成 feed，后面 feeds install 直接从磁盘读，不再联网
+          grep -q '^src-link vantage' feeds.conf.default || \
+            echo "src-link vantage $PWD/vantage-feed" >> feeds.conf.default
+          echo "==== feeds.conf.default ===="; cat feeds.conf.default
+
+          # 3) 基础 feeds 带重试拉取
+          n=0
+          until ./scripts/feeds update -a; do
+            n=$((n + 1))
+            echo "::warning::feeds update 第 ${n} 次失败"
+            if [ "$n" -ge 3 ]; then
+              echo "::error::feeds update 连续 3 次失败，看上面 git 的具体报错"
+              exit 1
+            fi
+            sleep 15
+          done
+
+          # 4) 修复锁定的 feeds/packages 中 Rust 1.96.0 预编译 CI-LLVM 已过期 404 的问题
+          if [ -f feeds/packages/lang/rust/Makefile ]; then
+            sed -i 's/--set=llvm.download-ci-llvm=true/--set=llvm.download-ci-llvm=false/' \
+              feeds/packages/lang/rust/Makefile
+            echo "==== Rust download-ci-llvm 状态 ===="
+            grep -n 'download-ci-llvm' feeds/packages/lang/rust/Makefile || true
+          fi
+
+          ./scripts/feeds install -a
+
+          # 5) 按 ZWRT package/utils/luci-app-lxc/VENDORED.md 规范移除 feed 同名包，确保使用内置定制版
+          ./scripts/feeds uninstall luci-app-lxc || true
+
+          echo "==== vantage 包是否进入构建树 ===="
+          ls package/feeds/vantage/ || {
+            echo "::error::vantage 的包没有安装进 package/feeds，feeds install 有问题"
+            exit 1
+          }
+
+      - name: 生成 .config（全机型共用自定义插件集 + 板级驱动自动保留）
+        run: |
+          if [ "$DEVICE" = "zte_zxslc-sr1010" ]; then
+            echo "::warning::zte_zxslc-sr1010 原厂双分区单槽上限仅 41 MiB，全量编入 sing-box/xray/dae/lxc 极易超容；大包建议改选 zte_zxslc-sr1010-max（106 MiB UBI）"
+          fi
+
+          # 行尾必须 LF，否则 defconfig 解析异常
+          # ZX279133（如 zte_f7005mv3）与 ZX279132（如 zte_g7615 / zte_g7615a）均统一归属 zte/zx279133 目标
+          # CONFIG_DEVEL=y 是让 CONFIG_CCACHE=y 与 CONFIG_BPF_TOOLCHAIN_HOST=y 生效的前提
+          printf '%s\n' \
+            'CONFIG_TARGET_zte=y' \
+            'CONFIG_TARGET_zte_zx279133=y' \
+            "CONFIG_TARGET_zte_zx279133_DEVICE_${DEVICE}=y" \
+            'CONFIG_DEVEL=y' \
+            'CONFIG_CCACHE=y' \
+            'CONFIG_BPF_TOOLCHAIN_HOST=y' \
+            > .config
+
+          # ---- 内核 BTF（仅在启用 dae 时打开 DEBUG_INFO + BTF，关闭 dae 时可进一步缩减内核体积）----
+          if [ "$WITH_DAE" = "true" ]; then
+            printf '%s\n' \
+              'CONFIG_KERNEL_DEBUG_INFO=y' \
+              '# CONFIG_KERNEL_DEBUG_INFO_REDUCED is not set' \
+              'CONFIG_KERNEL_DEBUG_INFO_BTF=y' \
+              >> .config
+          fi
+          printf '%s\n' \
+            'CONFIG_KERNEL_BPF_EVENTS=y' \
+            'CONFIG_KERNEL_XDP_SOCKETS=y' \
+            >> .config
+
+          # ---- 透明代理与 eBPF 内核模块（ZTE 平台由 kmod-npu-tun 替代 kmod-tun）----
+          printf '%s\n' \
+            'CONFIG_PACKAGE_kmod-nft-core=y' \
+            'CONFIG_PACKAGE_kmod-nft-nat=y' \
+            'CONFIG_PACKAGE_kmod-nft-tproxy=y' \
+            'CONFIG_PACKAGE_kmod-nft-socket=y' \
+            'CONFIG_PACKAGE_kmod-inet-diag=y' \
+            'CONFIG_PACKAGE_kmod-netlink-diag=y' \
+            'CONFIG_PACKAGE_kmod-npu-tun=y' \
+            'CONFIG_PACKAGE_kmod-veth=y' \
+            'CONFIG_PACKAGE_kmod-sched-core=y' \
+            'CONFIG_PACKAGE_kmod-sched-bpf=y' \
+            'CONFIG_PACKAGE_kmod-xdp-sockets-diag=y' \
+            >> .config
+
+          # ---- 代理软件（关闭冗余的 Shadowsocks-Rust，免编 rust/host，SS 协议由 sing-box / xray 覆盖）----
+          printf '%s\n' \
+            'CONFIG_PACKAGE_luci-app-passwall=y' \
+            'CONFIG_PACKAGE_luci-i18n-passwall-zh-cn=y' \
+            '# CONFIG_PACKAGE_luci-app-passwall_INCLUDE_Shadowsocks_Rust_Client is not set' \
+            '# CONFIG_PACKAGE_luci-app-passwall_INCLUDE_Shadowsocks_Rust_Server is not set' \
+            'CONFIG_PACKAGE_sing-box=y' \
+            'CONFIG_PACKAGE_xray-core=y' \
+            'CONFIG_PACKAGE_luci-app-prism=y' \
+            'CONFIG_PACKAGE_nftables-json=y' \
+            'CONFIG_PACKAGE_ip-full=y' \
+            >> .config
+
+          # ---- 分流管理界面（FlowProxy）----
+          printf '%s\n' \
+            'CONFIG_PACKAGE_luci-app-flowproxy=y' \
+            'CONFIG_PACKAGE_jsonfilter=y' \
+            'CONFIG_PACKAGE_iputils-arping=y' \
+            >> .config
+
+          # ---- mcfast：eBPF 组播入口快速转发 ----
+          printf '%s\n' \
+            'CONFIG_PACKAGE_mcfast=y' \
+            'CONFIG_PACKAGE_libbpf=y' \
+            >> .config
+
+          # ---- fwupdate：GitHub Releases 版本检测 + 在线一键升级 ----
+          printf '%s\n' \
+            'CONFIG_PACKAGE_fwupdate=y' \
+            'CONFIG_PACKAGE_luci-app-fwupdate=y' \
+            >> .config
+
+          # ---- LXC 容器（必须显式选 xz-utils 以满足 luci-app-lxc -> tar -> xz 的非自动依赖）----
+          printf '%s\n' \
+            'CONFIG_PACKAGE_xz-utils=y' \
+            'CONFIG_PACKAGE_lxc=y' \
+            'CONFIG_LXC_KERNEL_OPTIONS=y' \
+            'CONFIG_LXC_NETWORKING=y' \
+            'CONFIG_PACKAGE_luci-app-lxc=y' \
+            'CONFIG_PACKAGE_rpcd-mod-lxc=y' \
+            >> .config
+
+          # ---- AeroWRT 主题 ----
+          printf '%s\n' 'CONFIG_PACKAGE_luci-theme-aerowrt=y' >> .config
+
+          # ---- Vantage 主题（源码编入镜像）----
+          printf '%s\n' \
+            'CONFIG_PACKAGE_luci-theme-vantage=y' \
+            'CONFIG_PACKAGE_luci-app-vantage=y' \
+            'CONFIG_PACKAGE_luci-app-vantage-traffic=y' \
+            'CONFIG_PACKAGE_luci-i18n-vantage-theme-zh-cn=y' \
+            'CONFIG_PACKAGE_luci-i18n-vantage-zh-cn=y' \
+            'CONFIG_PACKAGE_luci-i18n-vantage-traffic-zh-cn=y' \
+            >> .config
+
+          # ---- ZeroTier（依赖 kmod-tun 已由 kmod-npu-tun 提供）----
+          printf '%s\n' \
+            'CONFIG_PACKAGE_zerotier=y' \
+            'CONFIG_PACKAGE_luci-app-zerotier=y' \
+            'CONFIG_PACKAGE_luci-i18n-zerotier-zh-cn=y' \
+            'CONFIG_PACKAGE_libminiupnpc=y' \
+            'CONFIG_PACKAGE_libnatpmp=y' \
+            'CONFIG_PACKAGE_libatomic=y' \
+            >> .config
+
+          # ---- dae（可选）----
+          if [ "$WITH_DAE" = "true" ]; then
+            printf '%s\n' \
+              'CONFIG_PACKAGE_dae=y' \
+              'CONFIG_PACKAGE_dae-geoip=y' \
+              'CONFIG_PACKAGE_dae-geosite=y' \
+              >> .config
+          fi
+
+          # ---- ramdisk（勾选时产出 initramfs.itb；仅内存版机型自动兜底开启；强制 XZ 压缩防链接溢出）----
+          if [ "${{ inputs.ramdisk }}" = "true" ] || \
+             [ "$DEVICE" = "zte_g7611v2" ] || [ "$DEVICE" = "star_sg659hz" ] || [ "$DEVICE" = "zte_g100s-17n3" ]; then
+            printf '%s\n' \
+              'CONFIG_TARGET_ROOTFS_INITRAMFS=y' \
+              'CONFIG_TARGET_INITRAMFS_COMPRESSION_XZ=y' \
+              >> .config
+          fi
+
+          make defconfig
+
+          echo "==== 关键配置与包是否保留在 .config ===="
+          mkdir -p logs
+          missing=0
+          dropped=""
+
+          # 硬性项：缺了直接报错停止，避免白跑
+          for sym in \
+            "CONFIG_TARGET_zte_zx279133_DEVICE_${DEVICE}" \
+            CONFIG_CCACHE CONFIG_BPF_TOOLCHAIN_HOST \
+            CONFIG_PACKAGE_kmod-nft-tproxy CONFIG_PACKAGE_kmod-nft-socket \
+            CONFIG_PACKAGE_kmod-inet-diag CONFIG_PACKAGE_kmod-netlink-diag \
+            CONFIG_PACKAGE_kmod-npu-tun \
+            CONFIG_PACKAGE_luci-app-passwall CONFIG_PACKAGE_sing-box CONFIG_PACKAGE_xray-core \
+            CONFIG_PACKAGE_luci-app-prism \
+            CONFIG_PACKAGE_fwupdate CONFIG_PACKAGE_luci-app-fwupdate \
+            CONFIG_PACKAGE_luci-theme-vantage CONFIG_PACKAGE_luci-app-vantage \
+            CONFIG_PACKAGE_luci-i18n-vantage-theme-zh-cn \
+            CONFIG_PACKAGE_zerotier CONFIG_PACKAGE_luci-app-zerotier; do
+            if grep -q "^${sym}=y" .config; then
+              echo "  OK   $sym"
+            else
+              echo "::error::defconfig 丢弃了 $sym（机型名不存在或依赖不满足），继续编译会白跑"
+              missing=1
+              dropped="${dropped}\nMUST  $sym"
+            fi
+          done
+
+          # G7615 V1 / G7615A 额外校验板级 MT7916 Wi-Fi 6 无线驱动与校准包完整保留
+          if [ "$DEVICE" = "zte_g7615" ] || [ "$DEVICE" = "zte_g7615a" ]; then
+            for wifi_sym in \
+              CONFIG_PACKAGE_kmod-mt7915e \
+              CONFIG_PACKAGE_kmod-mt7916-firmware \
+              CONFIG_PACKAGE_wpad-openssl \
+              CONFIG_PACKAGE_zte-wlan-caldata; do
+              if grep -q "^${wifi_sym}=y" .config; then
+                echo "  OK   $wifi_sym (G7615 Wi-Fi 6)"
+              else
+                echo "::error::defconfig 丢弃了 G7615 板级无线驱动 $wifi_sym"
+                missing=1
+                dropped="${dropped}\nMUST  $wifi_sym"
+              fi
+            done
+          fi
+
+          # 附加项：正常也应全部 OK，若丢弃则记录告警
+          for sym in \
+            CONFIG_PACKAGE_luci-app-flowproxy CONFIG_PACKAGE_mcfast \
+            CONFIG_PACKAGE_lxc CONFIG_PACKAGE_luci-app-lxc \
+            CONFIG_PACKAGE_luci-theme-aerowrt; do
+            if grep -q "^${sym}=y" .config; then
+              echo "  OK   $sym"
+            else
+              echo "::warning::defconfig 丢弃了 $sym（附加项，继续编）"
+              dropped="${dropped}\nOPT   $sym"
+            fi
+          done
+
+          if [ "$WITH_DAE" = "true" ]; then
+            for dae_sym in CONFIG_KERNEL_DEBUG_INFO CONFIG_KERNEL_DEBUG_INFO_BTF CONFIG_PACKAGE_dae; do
+              if grep -q "^${dae_sym}=y" .config; then
+                echo "  OK   $dae_sym"
+              else
+                echo "::error::开启 dae 时必须生效的 $dae_sym 被丢弃"
+                missing=1
+                dropped="${dropped}\nMUST  $dae_sym"
+              fi
+            done
+          fi
+
+          if grep -q '^CONFIG_BPF_TOOLCHAIN_BUILD_LLVM=y' .config; then
+            echo "::error::误触发了 CONFIG_BPF_TOOLCHAIN_BUILD_LLVM=y（会从源码编整套 LLVM）"
+            missing=1
+          fi
+
+          echo "==== .config 关键项实况 ===="
+          grep -E '^CONFIG_(TARGET_zte_zx279133_DEVICE_|CCACHE|BPF_TOOLCHAIN|KERNEL_DEBUG_INFO|TARGET_INITRAMFS_COMPRESSION)' .config || true
+
+          if [ -n "$dropped" ]; then
+            CFG_LOG="logs/config-check-${DEVICE}.txt"
+            {
+              echo "# config check — run #${{ github.run_number }}  $(date -u '+%F %T')Z  设备 ${DEVICE}"
+              echo
+              echo "## 被 defconfig 丢掉的符号"
+              printf "$dropped\n"
+              echo
+              echo "## .config 中的工具链与 DEBUG_INFO 相关"
+              grep -E '^CONFIG_(CCACHE|BPF_TOOLCHAIN|KERNEL_DEBUG_INFO)|^# CONFIG_KERNEL_DEBUG_INFO' .config || true
+            } > "$CFG_LOG"
+            cat "$CFG_LOG"
+            {
+              echo '### .config 自检（'"${DEVICE}"' · run #'"${{ github.run_number }}"'）'
+              echo '```'
+              cat "$CFG_LOG"
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+          [ "$missing" -eq 0 ] || exit 1
+
+      - name: 预置默认主题 Vantage 与 fwupdate 自动更新仓库指向
+        env:
+          CURRENT_REPO: ${{ github.repository }}
+        run: |
+          mkdir -p files/etc/uci-defaults
+
+          # 1) 首次启动自动切换为 Vantage 主题
+          cat > files/etc/uci-defaults/99-zzz-vantage-theme <<'SCRIPT'
+          #!/bin/sh
+          [ -f /www/luci-static/vantage/vantage.css ] || exit 0
+          if [ -f /etc/config/luci ] && [ "$(uci -q get luci.main.mediaurlbase)" != "/luci-static/vantage" ]; then
+              uci -q set luci.main.mediaurlbase='/luci-static/vantage'
+              uci -q commit luci
+          fi
+          rm -rf /tmp/luci-indexcache* /tmp/luci-modulecache/* 2>/dev/null
+          exit 0
+          SCRIPT
+          chmod +x files/etc/uci-defaults/99-zzz-vantage-theme
+
+          # 2) 将内置 fwupdate 默认检测的仓库（原为 cnjn/immortalwrt）自动指向当前 GitHub 仓库
+          #    若用户在路由器端保留配置升级且此前已自定义了 mirror / proxy / 其他私有源，不会覆盖用户设置
+          cat > files/etc/uci-defaults/99-zzz-fwupdate-repo <<'SCRIPT'
+          #!/bin/sh
+          [ -f /etc/config/fwupdate ] || exit 0
+          cur_repo="$(uci -q get fwupdate.main.repo)"
+          if [ -z "$cur_repo" ] || [ "$cur_repo" = "cnjn/immortalwrt" ]; then
+              uci -q set fwupdate.main.repo='__GITHUB_REPO__'
+              uci -q set fwupdate.main.auto_check='1'
+              uci -q commit fwupdate
+          fi
+          exit 0
+          SCRIPT
+          sed -i "s|__GITHUB_REPO__|${CURRENT_REPO}|g" files/etc/uci-defaults/99-zzz-fwupdate-repo
+          chmod +x files/etc/uci-defaults/99-zzz-fwupdate-repo
+
+          echo "==== 预置 uci-defaults 脚本 ===="
+          cat files/etc/uci-defaults/99-zzz-vantage-theme
+          echo "--------------------------------"
+          cat files/etc/uci-defaults/99-zzz-fwupdate-repo
+
+      - name: 下载源码包（失败自动单线程重试）
+        run: make download -j8 || make download -j1 V=s
+
+      - name: 编译（并行度自动，失败自动补采单线程精确日志）
+        shell: bash
+        run: |
+          set -o pipefail
+          free -h
+          make -j"${MAKE_JOBS:-3}" 2>&1 | tee build.log
+          rc=${PIPESTATUS[0]}
+          if [ "$rc" -ne 0 ]; then
+            echo "::error::并行 make 退出码 $rc，启动单线程 V=s 复现精确错误行（限时 300 秒）..."
+            timeout 300 make -j1 V=s 2>&1 | tee build-j1.log || true
+
+            mkdir -p logs
+            ERR_LOG="logs/build-errors-${DEVICE}.txt"
+            {
+              echo "# build errors — run #${{ github.run_number }} (${DEVICE})"
+              echo
+              echo "时间: $(date -u '+%F %T')Z   机型: ${DEVICE}   提交: ${{ github.sha }}"
+              echo
+              echo "## 单线程 V=s 精确复现尾部（优先看这里）"
+              if [ -s build-j1.log ]; then
+                tail -n 120 build-j1.log
+              else
+                echo "(未生成 build-j1.log)"
+              fi
+              echo
+              echo "## 并行编译失败的包（make Error 行）"
+              grep -a -E '\*\*\* \[.*\] Error [0-9]+' build.log | tail -n 60 || echo "(没抓到，看下面关键错误行)"
+              echo
+              echo "## 并行日志关键错误行"
+              grep -a -n -E '(Error [0-9]|error:|ERROR:|undefined reference|No rule to make target|Killed|Out of memory|No space left|cannot find -l|collect2|fatal error|relocation truncated)' build.log \
+                | grep -a -v -E 'error\.o|Werror|errors\.h|Werror=' | tail -n 80 || echo "(无匹配)"
+              echo
+              echo "## 并行日志最后 80 行"
+              tail -n 80 build.log
+            } > "$ERR_LOG"
+
+            echo "==== 摘要 ===="
+            sed -n '1,140p' "$ERR_LOG"
+
+            grep -a -n -E '(Error [0-9]|error:|Error:|undefined reference|No rule to make target|Killed|No space left|relocation truncated)' "$ERR_LOG" \
+              | grep -a -v -E 'error\.o|Werror' | head -n 20 | while IFS= read -r line; do
+                  line="${line//$'\r'/}"
+                  echo "::error::[${DEVICE}] ${line}"
+                done
+
+            {
+              echo '### 编译失败摘要（'"${DEVICE}"' · run #'"${{ github.run_number }}"'）'
+              echo '```'
+              head -n 140 "$ERR_LOG"
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+
+            exit "$rc"
+          fi
+          tail -n 40 build.log
+
+      - name: 校验产物、分区容量并按 fwupdate 规范重命名打包
+        run: |
+          set -euo pipefail
+          echo "==== 原始产物列表 ===="
+          find bin/targets -type f \( -name '*.bin' -o -name '*.itb' -o -name '*.img' \) \
+            -printf '%p  %k KB\n' | sort
+
+          # 1) 核对镜像内实际的 /etc/openwrt_release DISTRIB_REVISION（优先以此为准）
+          REL_FILE=$(find build_dir/target-* -path '*/root-*/etc/openwrt_release' | head -n1 || true)
+          if [ -n "$REL_FILE" ] && [ -f "$REL_FILE" ]; then
+            echo "==== 镜像内 /etc/openwrt_release ===="
+            cat "$REL_FILE"
+            ACTUAL_REV=$(sed -n "s/^DISTRIB_REVISION='\(.*\)'$/\1/p" "$REL_FILE" | head -n1)
+            if [ -n "$ACTUAL_REV" ]; then
+              FW_REV="$ACTUAL_REV"
+            fi
+          fi
+          echo "用于 Release 文件名后缀的最终版本号: ${FW_REV}"
+
+          # 校验版本号必须满足 fwupdate.uc 的 parse_revision 正则: ^r([0-9]+)(\+([0-9]+))?-([0-9a-f]+)$
+          if ! echo "$FW_REV" | grep -qE '^r[0-9]+(\+[0-9]+)?-[0-9a-f]+$'; then
+            echo "::error::DISTRIB_REVISION (${FW_REV}) 不符合 fwupdate 要求格式 r<数字>-<hash>"
+            exit 1
+          fi
+
+          # 2) Syzygy prod-single-104 分区方案（12 MiB kernel + 104 MiB rootfs UBI）防超容校验
+          if [ "$DEVICE" = "zte_g7615" ] || [ "$DEVICE" = "zte_g7615a" ] || [ "$DEVICE" = "cmdc_hx5-fm1pro" ]; then
+            for sysup in bin/targets/zte/zx279133/*-"${DEVICE}"-squashfs-sysupgrade.bin; do
+              [ -f "$sysup" ] || continue
+              kbytes=$( (tar -xOf "$sysup" --wildcards '*/kernel' 2>/dev/null || true) | wc -c )
+              rbytes=$( (tar -xOf "$sysup" --wildcards '*/root' 2>/dev/null || true) | wc -c )
+              echo "==== Syzygy 分区容量校验 ($sysup) ===="
+              echo "  kernel FIT : ${kbytes} bytes (上限 12582912 bytes / 12 MiB)"
+              echo "  rootfs UBI : ${rbytes} bytes (安全上限 104857600 bytes / 100 MiB)"
+              if [ "$kbytes" -gt 12582912 ]; then
+                echo "::error::kernel FIT 体积 (${kbytes} bytes) 超过 Syzygy 12 MiB kernel 分区上限！请在 Run workflow 时将 dae 设为 false 后重编"
+                exit 1
+              fi
+              if [ "$rbytes" -gt 104857600 ]; then
+                echo "::error::rootfs UBI 体积 (${rbytes} bytes) 超过 Syzygy 104 MiB rootfs 分区安全上限！"
+                exit 1
+              fi
+            done
+          fi
+
+          # 3) 按 fwupdate.uc 匹配规则整理发布目录 release-assets/
+          #    fwupdate.uc 要求升级固件文件名以 -r<count>-<hash>.bin 结尾，且机型名紧跟 _squashfs_ 或 _r<count>_
+          rm -rf release-assets
+          mkdir -p release-assets
+          shopt -s nullglob
+
+          for f in bin/targets/zte/zx279133/*.bin; do
+            base="$(basename "$f" .bin)"
+            cp -v "$f" "release-assets/${base}-${FW_REV}.bin"
+          done
+
+          for f in bin/targets/zte/zx279133/*.itb; do
+            base="$(basename "$f" .itb)"
+            cp -v "$f" "release-assets/${base}-${FW_REV}.itb"
+          done
+
+          for f in bin/targets/zte/zx279133/*.manifest; do
+            cp -v "$f" "release-assets/zwrt-${DEVICE}-${FW_REV}.manifest"
+          done
+
+          echo "FW_REV=${FW_REV}" > "release-assets/meta-${DEVICE}.env"
+          (
+            cd release-assets
+            sha256sum ./*.bin ./*.itb 2>/dev/null | sed 's| \./|  |' > "sha256sums-${DEVICE}.txt" || true
+          )
+
+          echo "==== 包含的核心目标包 ===="
+          grep -E 'passwall|sing-box|xray|prism|flowproxy|mcfast|fwupdate|lxc|aerowrt|vantage|zerotier|kmod-nft-tproxy|kmod-inet-diag|kmod-npu-tun|mt7915e|mt7916|zte-wlan-caldata|dae' \
+            bin/targets/zte/zx279133/*.manifest || true
+
+          echo "==== 最终归档与待发布文件（含 SHA-256）===="
+          ls -lh release-assets/
+          cat "release-assets/sha256sums-${DEVICE}.txt" || true
+
+      - name: 上传单机固件 Artifact
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: zwrt-${{ matrix.device }}-${{ github.run_number }}
+          path: |
+            release-assets/*.bin
+            release-assets/*.itb
+            release-assets/*.manifest
+            release-assets/sha256sums-*.txt
+            release-assets/meta-*.env
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: 失败时上传日志
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log-${{ matrix.device }}-${{ github.run_number }}
+          path: |
+            build.log
+            build-j1.log
+            logs/
+          if-no-files-found: ignore
+          retention-days: 7
+
+      - name: 把诊断文件写回独立 build-logs 分支（并发安全，不污染源码分支）
+        if: always()
+        run: |
+          if [ ! -d logs ] || [ -z "$(ls -A logs 2>/dev/null)" ]; then
+            echo "本次没有生成任何诊断文件（一切正常时就是这样），跳过"
+            exit 0
+          fi
+          echo "==== 待推送的诊断文件 ===="
+          ls -lh logs
+
+          REMOTE_URL=$(git config --get remote.origin.url)
+          AUTH_HEADER=$(git config --get http.https://github.com/.extraheader || true)
+          SRC_DIR="$PWD"
+          TMP_REPO=$(mktemp -d)
+
+          cd "$TMP_REPO"
+          git init -b build-logs
+          git config user.name  "zwrt-bot"
+          git config user.email "zwrt-bot@users.noreply.github.com"
+          [ -z "$AUTH_HEADER" ] || git config http.https://github.com/.extraheader "$AUTH_HEADER"
+          git remote add origin "$REMOTE_URL"
+
+          pushed=0
+          for attempt in 1 2 3; do
+            if git fetch --depth 1 origin build-logs 2>/dev/null; then
+              git checkout -B build-logs FETCH_HEAD
+            fi
+            mkdir -p logs
+            cp -f "$SRC_DIR"/logs/* logs/
+            git add logs
+            git commit -m "chore: build diagnostics for run ${{ github.run_number }} (${DEVICE}) [skip ci]" || true
+            if git push origin HEAD:refs/heads/build-logs; then
+              pushed=1
+              break
+            fi
+            sleep $((attempt * 3))
+          done
+
+          if [ "$pushed" = "1" ]; then
+            echo "诊断日志回写完成，免登录直读："
+            echo "  https://github.com/${{ github.repository }}/blob/build-logs/logs/config-check-${DEVICE}.txt"
+            echo "  https://github.com/${{ github.repository }}/blob/build-logs/logs/build-errors-${DEVICE}.txt"
+          else
+            echo "::warning::回写失败：请将仓库 Settings -> Actions -> General -> Workflow permissions 改为 Read and write"
+          fi
+
+  release:
+    name: 自动发布 GitHub Release（对接 fwupdate）
+    needs: [prepare, build]
+    if: ${{ inputs.publish_release && needs.build.result == 'success' }}
+    runs-on: ubuntu-24.04
+    env:
+      GH_TOKEN: ${{ github.token }}
+      CURRENT_REPO: ${{ github.repository }}
+      BRANCH_NAME: ${{ inputs.branch }}
+      WITH_DAE: ${{ inputs.dae }}
+    steps:
+      - name: 汇总全部机型的编译产物
+        uses: actions/download-artifact@v4
+        with:
+          pattern: zwrt-*-${{ github.run_number }}
+          path: all-artifacts
+          merge-multiple: true
+
+      - name: 发布正式 Release 并校验 fwupdate 兼容性
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+
+          echo "==== 汇总到的全部文件 ===="
+          ls -lh all-artifacts/
+
+          META_FILE=$(ls all-artifacts/meta-*.env | head -n1)
+          FW_REV=$(sed -n 's/^FW_REV=//p' "$META_FILE" | head -n1)
+          if [ -z "$FW_REV" ]; then
+            echo "::error::未能读取到 FW_REV 版本号"
+            exit 1
+          fi
+
+          cat all-artifacts/sha256sums-*.txt | sort -u > all-artifacts/sha256sums.txt
+
+          BINS=(all-artifacts/*.bin)
+          if [ "${#BINS[@]}" -eq 0 ]; then
+            echo "::error::没有任何 .bin 固件可发布（若仅编了纯内存版机型则不发布 sysupgrade Release）"
+            exit 1
+          fi
+
+          BUILD_TIME_CST=$(TZ=Asia/Shanghai date '+%Y-%m-%d %H:%M:%S')
+          TAG="${FW_REV}-run${{ github.run_number }}"
+          TITLE="ZWRT ${FW_REV} (${BUILD_TIME_CST} CST)"
+
+          {
+            echo "## ZWRT 自定义固件自动发布 (${FW_REV})"
+            echo
+            echo "- **固件修订号 (\`DISTRIB_REVISION\`)**：\`${FW_REV}\`"
+            echo "- **源码分支 / 提交**：\`${BRANCH_NAME}\` @ \`${{ github.sha }}\`"
+            echo "- **编译时间**：${BUILD_TIME_CST} (UTC+8)"
+            echo "- **内置主题与插件**：Vantage（默认主题）+ AeroWRT、PassWall、sing-box、xray-core、Prism、FlowProxy、mcfast、LXC 容器、ZeroTier、fwupdate 在线更新$( [ "$WITH_DAE" = "true" ] && echo '、dae (eBPF)' || true )"
+            echo
+            echo "### 在线自动更新说明（\`luci-app-fwupdate\`）"
+            echo "- 本固件已内置指向 \`${CURRENT_REPO}\`，刷入后路由器每天自动检测本仓库最新 Release，并在 **LuCI 概览页** 弹窗提醒。"
+            echo "- 进入 **系统 → 固件更新** 点击 **立即检查** / **下载并安装**，路由器会自动匹配本机型号（\`zte_f7005mv3\` 与 \`zte_g7615\` 同处一个 Release 互不串刷）、校验 GitHub SHA-256 并保留配置升级。"
+            echo "- 若国内直连下载慢，可在 **系统 → 固件更新** 的 **下载镜像** 填入 \`https://ghfast.top/\` 或配置本地代理地址。"
+            echo
+            echo "### SHA-256 校验值"
+            echo '```text'
+            cat all-artifacts/sha256sums.txt
+            echo '```'
+          } > release-notes.md
+
+          ASSETS=(all-artifacts/*.bin all-artifacts/*.itb all-artifacts/*.manifest all-artifacts/sha256sums.txt)
+
+          # 若同一 run 重跑过，先清理同 tag 旧 Release 保证幂等
+          if gh release view "$TAG" --repo "$CURRENT_REPO" >/dev/null 2>&1; then
+            gh release delete "$TAG" --cleanup-tag -y --repo "$CURRENT_REPO" || true
+          fi
+
+          # 注意：fwupdate.uc 会跳过 draft 和 prerelease，因此必须发布为正式 Release（不加 --draft / --prerelease）
+          gh release create "$TAG" "${ASSETS[@]}" \
+            --repo "$CURRENT_REPO" \
+            --target "${{ github.sha }}" \
+            --title "$TITLE" \
+            --notes-file release-notes.md \
+            --latest
+
+          echo "==== 校验 GitHub Release API 返回的 fwupdate 必需字段（文件名后缀 + sha256 digest）===="
+          REL_JSON=$(gh api "repos/${CURRENT_REPO}/releases/tags/${TAG}")
+          REL_URL=$(python3 -c '
+          import json, re, sys
+          rel = json.loads(sys.argv[1])
+          assert not rel.get("draft") and not rel.get("prerelease"), "Release 不能是 draft 或 prerelease"
+          bins = [a for a in rel.get("assets", []) if a.get("name", "").endswith(".bin")]
+          assert bins, "Release 中未找到 .bin 资产"
+          for a in bins:
+              name = a["name"]
+              digest = a.get("digest") or ""
+              if not re.search(r"-(r[0-9]+(\+[0-9]+)?-[0-9a-f]+)\.bin$", name):
+                  raise SystemExit(f"文件名不符合 fwupdate 正则: {name}")
+              print(f"  OK  {name}  size={a.get(\"size\")}  digest={digest}", file=sys.stderr)
+              if not re.match(r"^sha256:[0-9a-f]{64}$", digest):
+                  print(f"::warning::GitHub 尚未返回 {name} 的 sha256 digest ({digest})", file=sys.stderr)
+          print(rel["html_url"])
+          ' "$REL_JSON")
+
+          echo "Release 发布成功: ${REL_URL}"
+          {
+            echo "### GitHub Release 已自动发布"
+            echo "- **Release 链接**：${REL_URL}"
+            echo "- **版本号 (\`DISTRIB_REVISION\`)**：\`${FW_REV}\`"
+            echo '```text'
+            cat all-artifacts/sha256sums.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
