@@ -317,15 +317,27 @@ npu_tun_write() {
 
 npu_tun_read() {
 	local npu_sysfs="" raw=""
-	if npu_sysfs="$(find_npu_tun_sysfs)"; then
-		raw="$(tr '\n' ' ' < "$npu_sysfs" 2>/dev/null | sed 's/[[:space:]][[:space:]]*/ /g; s/^ //; s/ $//' || true)"
+	if [ -x "$MEM_TOOL" ]; then
+		raw="$("$MEM_TOOL" tun-stat 2>/dev/null | tr '\n' ' ' | sed 's/[[:space:]][[:space:]]*/ /g; s/^ //; s/ $//' || true)"
+		if [ -n "$raw" ]; then
+			printf '%s\n' "$raw"
+			return 0
+		fi
+		raw="$("$MEM_TOOL" tun-get 2>/dev/null | tr '\n' ' ' | sed 's/[[:space:]][[:space:]]*/ /g; s/^ //; s/ $//' || true)"
 		if [ -n "$raw" ]; then
 			printf '%s\n' "$raw"
 			return 0
 		fi
 	fi
-	if [ -x "$MEM_TOOL" ]; then
-		raw="$("$MEM_TOOL" tun-get 2>/dev/null | tr '\n' ' ' | sed 's/[[:space:]][[:space:]]*/ /g; s/^ //; s/ $//' || true)"
+	if [ -r /sys/kernel/debug/nnp/status ]; then
+		raw="$(grep '^tun_v2:' /sys/kernel/debug/nnp/status 2>/dev/null || true)"
+		if [ -n "$raw" ]; then
+			printf '%s\n' "$raw"
+			return 0
+		fi
+	fi
+	if npu_sysfs="$(find_npu_tun_sysfs)"; then
+		raw="$(tr '\n' ' ' < "$npu_sysfs" 2>/dev/null | sed 's/[[:space:]][[:space:]]*/ /g; s/^ //; s/ $//' || true)"
 		if [ -n "$raw" ]; then
 			printf '%s\n' "$raw"
 			return 0
@@ -1760,6 +1772,60 @@ ${vl}
 	append_yaml_list_item "$v" "$out"
 }
 
+trim_ws() {
+	local s="${1:-}"
+	s="${s#"${s%%[![:space:]]*}"}"
+	s="${s%"${s##*[![:space:]]}"}"
+	printf '%s' "$s"
+}
+
+append_yaml_nameserver_policy_item() {
+	local entry="${1:-}" out="${2:-$YAML_OUT_TARGET}"
+	local key="" val="" kl="" item="" items="" first=1 old_ifs=""
+	entry="$(printf '%s' "$entry" | tr -d '\r\n')"
+	entry="$(trim_ws "$entry")"
+	[ -n "$entry" ] || return 0
+	case "$entry" in
+		\#*) return 0 ;;
+		*=*) ;;
+		*) return 0 ;;
+	esac
+	key="$(trim_ws "${entry%%=*}")"
+	val="$(trim_ws "${entry#*=}")"
+	[ -n "$key" ] && [ -n "$val" ] || return 0
+	kl="$(printf '%s' "$key" | tr 'A-Z' 'a-z')"
+	case "${YAML_NSPOLICY_SEEN:-}" in
+		*"
+${kl}
+"*) return 0 ;;
+	esac
+	YAML_NSPOLICY_SEEN="${YAML_NSPOLICY_SEEN:-
+}${kl}
+"
+	case "$val" in
+		*,*)
+			old_ifs="$IFS"
+			IFS=','
+			for item in $val; do
+				IFS="$old_ifs"
+				item="$(trim_ws "$item")"
+				if [ -n "$item" ]; then
+					if [ "$first" -eq 1 ]; then
+						printf '    "%s":\n' "$(escape_yaml_dq "$key")" >> "$out"
+						first=0
+					fi
+					printf '      - "%s"\n' "$(escape_yaml_dq "$item")" >> "$out"
+				fi
+				IFS=','
+			done
+			IFS="$old_ifs"
+			;;
+		*)
+			printf '    "%s": "%s"\n' "$(escape_yaml_dq "$key")" "$(escape_yaml_dq "$val")" >> "$out"
+			;;
+	esac
+}
+
 # Return local DNS patterns that a single active local dnsmasq instance serves
 # authoritatively on 127.0.0.1:53 without risking a loopback forwarding cycle.
 collect_mihomo_local_dns_names() {
@@ -1778,6 +1844,7 @@ collect_mihomo_local_dns_names() {
 		_iface_lo=0
 		_notiface_lo=0
 		_loop_upstream=0
+		_same_port=0
 		_raw_locals=""
 		_raw_domains=""
 
@@ -1820,6 +1887,14 @@ collect_mihomo_local_dns_names() {
 				*/*) _srv="${_srv##*/}" ;;
 			esac
 			_srv="${_srv%%@*}"
+			# Mihomo listens on all addresses. A LAN address or another
+			# loopback alias on this port can also point back to Prism.
+			case "$_srv" in
+				*'#'*)
+					if [ "${_srv##*#}" -eq "$CFG_DNS_PORT" ] 2>/dev/null; then
+						_same_port=1
+					fi ;;
+			esac
 			case "$_srv" in
 				"127.0.0.1#${CFG_DNS_PORT}"|"::1#${CFG_DNS_PORT}"|"localhost#${CFG_DNS_PORT}")
 					_loop_upstream=1 ;;
@@ -1924,6 +1999,12 @@ collect_mihomo_local_dns_names() {
 				if (!covered) print d
 			}
 		}' | LC_ALL=C sort -u
+
+		# Keep the existing patterns for Fake-IP and the main resolver.
+		# A dnsmasq forward back to Prism must not gain a DIRECT lookup.
+		if [ "${1:-}" = "--check-direct" ] && [ "$_same_port" = "1" ]; then
+			exit 1
+		fi
 	)
 }
 
@@ -2188,8 +2269,10 @@ EOF
 		fi
 	fi
 
-	local local_dns_names="" local_dns_name
-	local_dns_names="$(collect_mihomo_local_dns_names)"
+	local local_dns_names="" local_dns_name follow_local_policy=0
+	if local_dns_names="$(collect_mihomo_local_dns_names --check-direct)" && [ -n "$local_dns_names" ]; then
+		follow_local_policy=1
+	fi
 
 	printf '  fake-ip-filter:\n' >> "$out"
 	YAML_OUT_TARGET="$out"
@@ -2230,6 +2313,11 @@ EOF
 		printf '    - "223.5.5.5"\n    - "119.29.29.29"\n' >> "$out"
 	fi
 
+	# DIRECT can resolve a cached LAN name again after the initial lookup.
+	if [ "$follow_local_policy" = "1" ]; then
+		printf '  direct-nameserver-follow-policy: true\n' >> "$out"
+	fi
+
 	printf '  nameserver:\n' >> "$out"
 	YAML_LIST_CNT=0
 	if [ "$CFG_MODE" = "direct" ]; then
@@ -2241,6 +2329,9 @@ EOF
 	fi
 
 	printf '  nameserver-policy:\n' >> "$out"
+	YAML_NSPOLICY_SEEN="
+"
+	config_list_foreach config nameserver_policy append_yaml_nameserver_policy_item "$out"
 	printf '    "+.msftconnecttest.com,+.msftncsi.com,+.connectivitycheck.gstatic.com,+.captive.apple.com,+.ntp.org,ntp.*.com,time.*.com,time.*.gov,time.*.apple.com,+.stun.l.google.com,stun.*.*,stun.*.*.*":\n' >> "$out"
 	if [ "$has_cndns" -gt 0 ]; then
 		config_list_foreach config cn_dns append_yaml_direct_policy_item "$out"
@@ -5651,6 +5742,29 @@ cmd_download_ui() {
 	return 0
 }
 
+# The table preview can end before prerouting. Check the exact return
+# rules generated by emit_prism_nft_file without dumping the chain.
+diag_region_bypass() {
+	local rules bypass="$CFG_BYPASS_CN"
+	case "$bypass" in 0|1) ;; *) bypass=unknown ;; esac
+	printf 'UCI bypass_cn=%s ipv6=%s npu_offload=%s dl_direct=%s\n' \
+		"$bypass" "$CFG_IPV6" "$CFG_NPU" "$CFG_DL_DIRECT"
+
+	rules="$(nft -t list chain inet prism prerouting 2>/dev/null)" || rules=""
+	printf '%s\n' "$rules" | awk '
+		$1 == "chain" && $2 == "prerouting" && $3 == "{" { inside = 1; next }
+		inside && $1 == "}" { complete = 1; exit }
+		inside && NF == 4 && $2 == "daddr" && $4 == "return" {
+			if ($1 == "ip" && $3 == "@cn_v4") v4 = 1
+			if ($1 == "ip6" && $3 == "@cn_v6") v6 = 1
+		}
+		END {
+			printf "prerouting return rules (presence only) cn_v4=%s cn_v6=%s\n",
+				complete ? (v4 ? "yes" : "no") : "unknown",
+				complete ? (v6 ? "yes" : "no") : "unknown"
+		}'
+}
+
 cmd_diag() {
 	load_uci_cfg
 	printf '=== Prism Runtime Diagnostics ===\n'
@@ -5686,6 +5800,7 @@ cmd_diag() {
 	printf '\n--- IP Rules (table %s) ---\n' "$RT_TABLE"
 	ip rule list 2>&1 | grep -E "lookup $RT_TABLE|pref $RT_PREF" || echo '(none)'
 	printf '\n--- nftables table inet prism ---\n'
+	diag_region_bypass
 	if nft_table_exists prism; then
 		nft -t list table inet prism 2>&1 | head -n 64
 		printf 'dynamic_direct_v4 elements: %s\n' "$(nft list set inet prism dynamic_direct_v4 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+' | wc -l | tr -d ' ')"

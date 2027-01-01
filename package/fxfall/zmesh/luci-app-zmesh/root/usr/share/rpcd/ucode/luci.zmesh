@@ -20,6 +20,8 @@ const STOCK_LED_OFF = '/var/run/rtl9617c_leds_off';
 const LED_LOCATE_PID = '/tmp/zmesh-led-locate.pid';
 const LED_LOCATE_SNAP = '/tmp/zmesh-led-locate.json';
 const SR1010_NETLED_PID = '/var/run/sr1010-netled.pid';
+const FTTR_FDB_PATH = '/sys/kernel/debug/nnp/fttr_fdb';
+const FTTR_FDB_MAX_AGE_MS = 300000;
 
 const LED_NETDEV_MODES = [
 	'link', 'link_10', 'link_100', 'link_1000', 'link_2500', 'link_5000', 'link_10000',
@@ -240,6 +242,17 @@ function read_passphrase(g) {
 	return '';
 }
 
+/* The quick form may show a local AP before zmeshd has a profile to send.
+ * As in sync-local-wifi, even a disabled AC profile owns its named SSID. */
+function quick_wifi_source(uci, ssid, key, prefilled) {
+	let source = prefilled ? 'prefill' : (ssid == 'ZMesh' && !length(key) ? 'default' : 'mesh');
+	uci.foreach('zmesh', 'wlan_profile', (s) => {
+		if (length(trim('' + (s.ssid || ''))))
+			source = 'ac';
+	});
+	return source;
+}
+
 /* An ac_guard section goes before the list in global: keep both the same */
 function guard_acl(uci, mode, macs) {
 	uci.foreach('zmesh', 'ac_guard', (s) => {
@@ -307,6 +320,15 @@ function user_disabled_set(uci_z) {
 	return zu.load('zte_mesh') && zu.get('zte_mesh', 'global', 'user_disabled') == '1';
 }
 
+function clear_legacy_user_disabled() {
+	const cdir = getenv('ZMESH_UCI_CONFDIR');
+	const zu = cdir ? cursor(cdir) : cursor();
+	if (zu.load('zte_mesh') && zu.get('zte_mesh', 'global', 'user_disabled') != null) {
+		zu.delete('zte_mesh', 'global', 'user_disabled');
+		zu.commit('zte_mesh');
+	}
+}
+
 function clear_user_disabled(uci_z) {
 	const cdir = getenv('ZMESH_UCI_CONFDIR');
 	const uci = uci_z || (cdir ? cursor(cdir) : cursor());
@@ -317,11 +339,9 @@ function clear_user_disabled(uci_z) {
 		if (!uci_z)
 			uci.commit('zmesh');
 	}
-	const zu = cdir ? cursor(cdir) : cursor();
-	if (zu.load('zte_mesh') && zu.get('zte_mesh', 'global', 'user_disabled') != null) {
-		zu.delete('zte_mesh', 'global', 'user_disabled');
-		zu.commit('zte_mesh');
-	}
+	/* With a caller-owned cursor, defer the legacy write until its commit succeeds. */
+	if (!uci_z)
+		clear_legacy_user_disabled();
 }
 
 function woe_status() {
@@ -417,6 +437,8 @@ function action_error_text(code, proto) {
 		'node offline': '该节点当前不在线',
 		'node is not admitted': '该节点还没有被允许加入',
 		'invalid_target_bssid': '目标节点的 Wi-Fi 无效，无法引导',
+		'target_unavailable': '目标节点的 Wi-Fi 尚未就绪，无法引导',
+		'target_channel_unknown': '目标节点的 Wi-Fi 信道未知或无效，无法引导',
 		'sta_not_associated': '该终端当前没有连接任何节点的 Wi-Fi',
 		'io error': '指令发送失败',
 		'channel not supported': '该射频不支持这个信道，或所选频宽在此信道不可用',
@@ -432,6 +454,11 @@ function ctl_result(r, proto) {
 		return r;
 	return { ok: false, daemon_online: true, refused: true, code: r.result?.error || '',
 		 error: action_error_text(r.result?.error, proto) };
+}
+
+/* A different sender cannot make a rejected destination usable. */
+function steer_target_refused(r) {
+	return r.refused && (r.code in [ 'target_unavailable', 'target_channel_unknown' ]);
 }
 
 /*
@@ -1999,8 +2026,9 @@ function normalize_remote_radios(raw_radios, norm_proto, ov) {
 	return out;
 }
 
-function read_mesh_backhaul_stats(ifname) {
-	const out = { rssi: null, tx_mbps: 0, rx_mbps: 0 };
+/* A single wireless bridge port can serve several mesh neighbors. */
+function read_mesh_backhaul_stats(ifname, peer_owner) {
+	const out = {};
 	if (!ifname || !is_wireless_bridge_port(ifname) || !match(ifname, /^[A-Za-z0-9_.-]{1,32}$/))
 		return out;
 	const p = popen(`iw dev ${ifname} station dump 2>/dev/null`, 'r');
@@ -2009,19 +2037,25 @@ function read_mesh_backhaul_stats(ifname) {
 	const raw = p.read('all') || '';
 	p.close();
 	let cur = null;
-	let fallback = null;
+	const save_peer = () => {
+		/* Multiple active radio addresses for one node are ambiguous. */
+		if (cur)
+			out[cur.id] = exists(out, cur.id) ? null : cur;
+	};
 	for (let line in split(raw, '\n')) {
-		const sm = match(line, /^Station\s+[0-9a-fA-F:]{17}/);
-		if (sm) {
-			if (cur && !fallback)
-				fallback = cur;
-			cur = { rssi: null, tx_mbps: 0, rx_mbps: 0, estab: false };
+		if (match(line, /^Station\s/)) {
+			save_peer();
+			const sm = match(line, /^Station\s+([0-9a-fA-F:]{17})(\s|$)/);
+			const id = sm && peer_owner[lc(sm[1])];
+			cur = id ? { id, rssi: null, tx_mbps: 0, rx_mbps: 0 } : null;
 			continue;
 		}
 		if (!cur)
 			continue;
-		if (index(line, 'mesh plink:') >= 0 && index(line, 'ESTAB') >= 0)
-			cur.estab = true;
+		if (index(line, 'mesh plink:') >= 0 && !match(line, /mesh plink:\s*ESTAB\s*$/)) {
+			cur = null;
+			continue;
+		}
 		const sigm = match(line, /^\s*signal:\s*(-[0-9]+)/);
 		if (sigm && cur.rssi == null)
 			cur.rssi = +sigm[1];
@@ -2032,11 +2066,7 @@ function read_mesh_backhaul_stats(ifname) {
 		if (rxm)
 			cur.rx_mbps = int(+rxm[1] + 0.5);
 	}
-	if (cur && cur.estab)
-		return { rssi: cur.rssi, tx_mbps: cur.tx_mbps, rx_mbps: cur.rx_mbps };
-	const pick = cur || fallback;
-	if (pick)
-		return { rssi: pick.rssi, tx_mbps: pick.tx_mbps, rx_mbps: pick.rx_mbps };
+	save_peer();
 	return out;
 }
 
@@ -2111,24 +2141,31 @@ function build_topology_nodes(uci, g, live_status, raw_nodes, acl_mode, acl_list
 
 	/* Pass 1: Collect remote node identity, mesh infrastructure MACs, and daemon-reported clients */
 	const wireless_bh_ports = {};
+	const mesh_stats_by_port = {};
+	const peer_owner = {};
+	const note_peer = (mac, id) => {
+		if (!valid_mac(mac))
+			return;
+		/* Local addresses and aliases shared by different nodes have no unique peer. */
+		if (normalize_unicast_mac(mac))
+			peer_owner[mac] = (!mesh_macs[mac] || peer_owner[mac] == id) ? id : null;
+		mesh_macs[mac] = true;
+	};
 	for (let r in (raw_nodes || [])) {
 		const am = lc(trim('' + (r.al_mac || r.node_id || '')));
 		if (!valid_mac(am) || am == ctrl_mac)
 			continue;
-		mesh_macs[am] = true;
+		note_peer(am, am);
 		const br_mac_lc = lc(trim('' + (r.br_mac || '')));
-		if (valid_mac(br_mac_lc))
-			mesh_macs[br_mac_lc] = true;
+		note_peer(br_mac_lc, am);
 		const p_fdb = fdb_map[am] || (valid_mac(br_mac_lc) ? (fdb_map[br_mac_lc] || '') : '');
 		if (r.online !== false && length(p_fdb) > 0 && is_wireless_bridge_port(p_fdb))
 			wireless_bh_ports[p_fdb] = true;
 		for (let rad in (type(r.radios) == 'array' ? r.radios : [])) {
 			const rb = lc(trim('' + (rad.bssid || '')));
 			const rr = lc(trim('' + (rad.ruid || '')));
-			if (valid_mac(rb))
-				mesh_macs[rb] = true;
-			if (valid_mac(rr))
-				mesh_macs[rr] = true;
+			note_peer(rb, am);
+			note_peer(rr, am);
 		}
 	}
 
@@ -2146,9 +2183,11 @@ function build_topology_nodes(uci, g, live_status, raw_nodes, acl_mode, acl_list
 		const bh_port = node_fdb_port || r.backhaul_port || '';
 		const bh_spd = bh_port ? (port_info.speed_by_if[bh_port] || 0) : 0;
 		let bh_mesh_stats = null;
-		if (length(bh_port) > 0 && is_wireless_bridge_port(bh_port) && norm_bh == 'wired') {
+		if (length(bh_port) > 0 && is_wireless_bridge_port(bh_port) && norm_bh == 'wired')
 			norm_bh = '80211s';
-			bh_mesh_stats = read_mesh_backhaul_stats(bh_port);
+		if (is_online_node && norm_bh == '80211s' && +(r.hops || 1) == 1 && is_wireless_bridge_port(bh_port)) {
+			mesh_stats_by_port[bh_port] ??= read_mesh_backhaul_stats(bh_port, peer_owner);
+			bh_mesh_stats = mesh_stats_by_port[bh_port][am];
 		}
 
 		if (is_online_node && length(node_fdb_port) > 0 && !is_wireless_bridge_port(node_fdb_port) && norm_bh == 'wired')
@@ -2429,7 +2468,7 @@ function build_topology_nodes(uci, g, live_status, raw_nodes, acl_mode, acl_list
 				if (length(am_lc) >= 12)
 					mesh_by_mac[am_lc] = mn;
 			}
-			const pending_onus = [];
+			let pending_onus = [];
 			const apply_fttr_match = function(matched, o, sn_clean, is_on, onu_rx, onu_tx, olt_rx, health, raw_unis, build_fttr_ports) {
 				merged_ids[matched.node_id] = true;
 				matched.fttr_merged = true;
@@ -2545,7 +2584,7 @@ function build_topology_nodes(uci, g, live_status, raw_nodes, acl_mode, acl_list
 					return out_ports;
 				};
 
-				const omac_lc = lc(trim('' + (o.mac || '')));
+				const omac_lc = lc(trim('' + (o.mac || o.mgmt_mac || '')));
 				const matched = mesh_by_sn[sn_lc] || (length(omac_lc) >= 12 ? mesh_by_mac[omac_lc] : null) || null;
 				if (matched && !merged_ids[matched.node_id]) {
 					apply_fttr_match(matched, o, sn_clean, is_on, onu_rx, onu_tx, olt_rx, health, raw_unis, build_fttr_ports);
@@ -2555,9 +2594,103 @@ function build_topology_nodes(uci, g, live_status, raw_nodes, acl_mode, acl_list
 					});
 				}
 			}
+			/* Secondary match via fresh NNP FTTR FDB entries: require a unique 1:1
+			 * online ONU (matching data_gem when known) <-> Mesh AL MAC pair so
+			 * client MACs and cross-ONU conflicts never cause a false merge.
+			 */
+			if (length(pending_onus) > 0) {
+				const fdb_raw = readfile(FTTR_FDB_PATH);
+				if (type(fdb_raw) == 'string' && length(fdb_raw) > 0) {
+					const pending_by_oid = {};
+					const dup_oid = {};
+					for (let po in pending_onus) {
+						if (!po.is_on || po.o.onu_id == null)
+							continue;
+						const oid_k = '' + (+po.o.onu_id);
+						if (pending_by_oid[oid_k]) {
+							dup_oid[oid_k] = true;
+							delete pending_by_oid[oid_k];
+						} else if (!dup_oid[oid_k]) {
+							pending_by_oid[oid_k] = po;
+						}
+					}
+					const onu_cands = {};
+					const node_cands = {};
+					for (let line in split(fdb_raw, '\n')) {
+						let fmac = '', fgem = -1, foid = '', fage = -1;
+						for (let tok in split(trim(line), /[ \t]+/)) {
+							if (substr(tok, 0, 4) == 'mac=') {
+								const mv = match(substr(tok, 4), /^([0-9a-fA-F]{2}(:[0-9a-fA-F]{2}){5})$/);
+								if (mv)
+									fmac = lc(mv[1]);
+							} else if (substr(tok, 0, 6) == 'gem=0x') {
+								const gv = match(substr(tok, 6), /^([0-9a-fA-F]+)$/);
+								if (gv)
+									fgem = int(gv[1], 16);
+							} else if (substr(tok, 0, 4) == 'onu=') {
+								const ov = match(substr(tok, 4), /^([0-9]+)$/);
+								if (ov)
+									foid = '' + (+ov[1]);
+							} else if (substr(tok, 0, 7) == 'age_ms=') {
+								const av = match(substr(tok, 7), /^([0-9]+)$/);
+								if (av)
+									fage = +av[1];
+							}
+						}
+						if (!length(fmac) || fgem < 0 || !length(foid) || fage < 0)
+							continue;
+						if (fage > FTTR_FDB_MAX_AGE_MS)
+							continue;
+						const mn = mesh_by_mac[fmac];
+						if (!mn || !mn.online || merged_ids[mn.node_id])
+							continue;
+						/* Only direct hop-1 non-wireless candidates on fttr0 (or unresolved port) */
+						if (+(mn.hops || 1) > 1)
+							continue;
+						if (mn.backhaul_type == '80211s' || mn.backhaul_type == 'wds' || mn.backhaul_type == 'mwds')
+							continue;
+						const mn_if = lc(trim('' + (mn.rx_ifname || mn.backhaul_port || '')));
+						if (length(mn_if) > 0 && mn_if != 'fttr0')
+							continue;
+						const po = pending_by_oid[foid];
+						if (!po)
+							continue;
+						const dgem = +(po.o.data_gem || 0);
+						if (dgem > 0 && fgem != dgem)
+							continue;
+						if (!onu_cands[foid])
+							onu_cands[foid] = {};
+						onu_cands[foid][mn.node_id] = mn;
+						if (!node_cands[mn.node_id])
+							node_cands[mn.node_id] = {};
+						node_cands[mn.node_id][foid] = true;
+					}
+					const still_pending = [];
+					for (let po in pending_onus) {
+						const foid = (po.is_on && po.o.onu_id != null) ? ('' + (+po.o.onu_id)) : '';
+						const oc = length(foid) > 0 ? onu_cands[foid] : null;
+						const okeys = oc ? keys(oc) : [];
+						if (length(okeys) == 1) {
+							const nid = okeys[0];
+							const nc = node_cands[nid];
+							const mn = oc[nid];
+							if (nc && length(keys(nc)) == 1 && mn && !merged_ids[mn.node_id]) {
+								apply_fttr_match(mn, po.o, po.sn_clean, po.is_on, po.onu_rx, po.onu_tx, po.olt_rx, po.health, po.raw_unis, po.build_fttr_ports);
+								continue;
+							}
+						}
+						push(still_pending, po);
+					}
+					pending_onus = still_pending;
+				}
+			}
 			const unmatched_fttr_nodes = [];
 			for (let mn in nodes) {
 				if (mn.node_id == ctrl_mac || merged_ids[mn.node_id] || !mn.online)
+					continue;
+				if (+(mn.hops || 1) > 1)
+					continue;
+				if (mn.backhaul_type == '80211s' || mn.backhaul_type == 'wds' || mn.backhaul_type == 'mwds')
 					continue;
 				if (lc(mn.rx_ifname || '') == 'fttr0' || uc(mn.backhaul_port || '') == 'FTTR0')
 					push(unmatched_fttr_nodes, mn);
@@ -2579,7 +2712,7 @@ function build_topology_nodes(uci, g, live_status, raw_nodes, acl_mode, acl_list
 				const sn_lc = po.sn_lc;
 				const is_on = po.is_on;
 				const onu_ov = lookup_override(overrides, `fttr-${sn_lc}`);
-				const onu_name = o.alias || `FTTR-ONU-${o.onu_id || 1}`;
+				const onu_name = o.alias || `FTTR-ONU-${o.onu_id != null ? o.onu_id : 1}`;
 				push(nodes, {
 					node_id: `fttr-${sn_lc}`,
 					al_mac: o.mac || sn_clean,
@@ -2871,8 +3004,15 @@ function neighbor_report(a) {
 	/* The 20 MHz operating class is enough for the client to find the primary channel */
 	const cls = (a.band == '6g') ? 131 : ((ch <= 13) ? 81 : ((ch == 14) ? 82 :
 		((ch <= 48) ? 115 : ((ch <= 64) ? 118 : ((ch <= 144) ? 121 : 125)))));
-	return sprintf('%s%s%02x%02x%02x', replace(a.bssid, /:/g, ''),
-		(a.band == '5g') ? '06082600' : '06082200', cls, ch, 14);
+	/* BSSID Information (LE32): unknown reachability, security, RM and HE.
+	 * HT applies to 2.4/5 GHz and VHT only to 5 GHz. */
+	let info = 0x02 | 0x04 | (1 << 7) | (1 << 14);
+	if (a.band == '2g' || a.band == '5g')
+		info |= 1 << 11;
+	if (a.band == '5g')
+		info |= 1 << 12;
+	return sprintf('%s%02x%02x0000%02x%02x%02x', replace(a.bssid, /:/g, ''),
+		info & 0xff, info >> 8, cls, ch, 14);
 }
 
 /* Where the client is now: { obj } on this unit, { node } on another one */
@@ -3156,6 +3296,26 @@ function read_roam_engine(g) {
 }
 
 const methods = {
+	/* Network → Wireless only needs a link decision, never the quick form.
+	 * A standalone controller is enabled even on an untouched installation.
+	 */
+	get_wifi_hint: {
+		call: function() {
+			const cdir = getenv('ZMESH_UCI_CONFDIR');
+			const uci = cdir ? cursor(cdir) : cursor();
+			if (uci.get('zmesh', 'global', 'enabled') != '1' ||
+			    !(uci.get('zmesh', 'global', 'role') in [ 'controller', 'main' ]) ||
+			    user_disabled_set(uci) || is_fttr_slave_local(uci) ||
+			    uci.get_first('zmesh', 'wlan_profile') != null)
+				return { show: false };
+
+			return { show: uci.get('zte_fttr', 'global', 'enabled') == '1' ||
+			              uci.get('zmesh', 'global', 'arch_mode') == 'easymesh_std' ||
+			              uci.get('zmesh', 'global', 'onboard_state') == 'configured' ||
+			              uci.get_first('zmesh', 'node') != null };
+		}
+	},
+
 	/*
 	 * High-frequency 5s polling endpoint:
 	 * Strictly redacts all Wi-Fi passphrases, extra BSS keys, and mesh_key/mesh_token.
@@ -3343,6 +3503,7 @@ const methods = {
 			let key_val = read_passphrase(g);
 			let ssid_base = g.ssid || 'ZMesh';
 			let enc_base = g.encryption || 'sae-mixed';
+			let prefilled = false;
 			if (length(key_val) == 0 && (!g.ssid || g.ssid == 'ZMesh')) {
 				try {
 					uci.load('wireless');
@@ -3354,6 +3515,7 @@ const methods = {
 						}
 					});
 					if (found_ap) {
+						prefilled = true;
 						ssid_base = '' + found_ap.ssid;
 						if (found_ap.key && length('' + found_ap.key) >= 8)
 							key_val = '' + found_ap.key;
@@ -3419,6 +3581,7 @@ const methods = {
 				onboard_state: g.onboard_state || (g.enabled == '1' ? 'standalone' : 'unconfigured'),
 				fttr_cascade: g.fttr_cascade == '1',
 				wps_gate_1905: g.wps_gate_1905 != '0',
+				wifi_profile_source: quick_wifi_source(uci, ssid_base, key_val, prefilled),
 				ssid: ssid_base,
 				key: key_val,
 				encryption: enc_base,
@@ -3776,7 +3939,8 @@ const methods = {
 			}
 
 			uci.set('zmesh', 'global', 'enabled', want_en ? '1' : '0');
-			if (want_en && (!was_en || role == 'agent'))
+			const resume = want_en && (!was_en || role == 'agent');
+			if (resume)
 				clear_user_disabled(uci);
 			/*
 			 * Mesh switched off on an agent: enabled=0 role=agent alone is
@@ -3845,11 +4009,9 @@ const methods = {
 			if (p.guest_key != null)
 				uci.set('zmesh', 'global', 'guest_key', g_key);
 			/* Switched on, or another time chosen: it runs from now */
-			if (!guest_en || !guest_was || int(g_dur) != dur_was) {
+			const reset_guest = !guest_en || !guest_was || int(g_dur) != dur_was;
+			if (reset_guest)
 				uci.delete('zmesh', 'global', 'guest_until');
-				if (access('/var/run/zmesh/guest-end'))
-					unlink('/var/run/zmesh/guest-end');
-			}
 			uci.set('zmesh', 'global', 'guest_duration_hours', '' + int(g_dur));
 
 			if (type(p.extra_bss) == 'array') {
@@ -3888,7 +4050,12 @@ const methods = {
 				else
 					uci.delete('zmesh', 'global', 'band_5g_htmode');
 			}
-			uci.commit('zmesh');
+			if (!uci.commit('zmesh'))
+				return { ok: false, error: 'Mesh 设置保存失败' };
+			if (resume)
+				clear_legacy_user_disabled();
+			if (reset_guest && access('/var/run/zmesh/guest-end'))
+				unlink('/var/run/zmesh/guest-end');
 			if (want_en)
 				sync_local_wifi(true);
 			const running = ensure_zmeshd(want_en, want_en, ssid);
@@ -3905,7 +4072,8 @@ const methods = {
 			let warning = '';
 			if (want_en && role != 'agent' && length(bands_switched))
 				warning = join('；', switch_bands_direct(uci.get_all('zmesh', 'global'), bands_switched));
-			return { ok: true, enabled: want_en, service_running: running, warning };
+			return { ok: true, enabled: want_en, service_running: running, role, warning,
+			         wifi_profile_source: quick_wifi_source(uci, ssid, key, false) };
 		}
 	},
 
@@ -4860,6 +5028,8 @@ const methods = {
 					const sr = node_action(at.node, 'steer', sp, at.proto);
 					if (sr.ok)
 						return { ok: true, steered: true, remote: true };
+					if (steer_target_refused(sr))
+						return { ok: false, error: sr.error };
 					err = sr.error;
 				}
 
@@ -4867,6 +5037,8 @@ const methods = {
 				const r = ctl_result(call_ctl([ 'roam', mac, dst.bssid ]));
 				if (r.ok)
 					return { ok: true, steered: true, remote: false, daemon: true };
+				if (steer_target_refused(r))
+					return { ok: false, error: r.error };
 				if (length(at.obj)) {
 					const nr = neighbor_report(dst);
 					const btm = {

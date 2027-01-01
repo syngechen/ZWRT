@@ -153,11 +153,26 @@ static int zte_nnp_wed_attach(struct mtk_wed_device *dev) __releases(RCU)
 			struct zte_nnp_woe_band_ctx *bc = &w->bands[b];
 			u16 ts = 0U, tc = 0U;
 
-			ret = zte_nnp_woe_alloc_band_tokens(w->active_prof, b,
+			ret = zte_nnp_woe_alloc_band_tokens(w->active_prof,
+							    w->is_zx279132, b,
 							    &ts, &tc);
 			if (ret) {
 				mutex_unlock(&w->lease_lock);
 				goto err_release_claim;
+			}
+			if (!w->is_zx279132) {
+				u32 pool_bytes = (u32)tc *
+						 ZTE_NNP_WOE_TX_SLOT_BYTES;
+				u32 pool_end = w->ledger.base_pa +
+					       ZTE_NNP_WOE_TX_POOL_TOTAL_BYTES;
+
+				if (w->ledger.bands[b].tx_pool_pa + pool_bytes >
+				    pool_end) {
+					mutex_unlock(&w->lease_lock);
+					ret = -ERANGE;
+					goto err_release_claim;
+				}
+				w->ledger.bands[b].tx_pool_bytes = pool_bytes;
 			}
 			bc->wed = dev;
 			bc->chip_gen = chip_gen;
@@ -293,10 +308,11 @@ static int zte_nnp_wed_tx_ring_setup(struct mtk_wed_device *dev, int ring,
 {
 	struct zte_nnp_woe_band_ctx *bc = zte_wed_ring_to_band(dev, ring);
 	struct mtk_wed_ring *wr;
+	bool first_setup;
 	u32 reg_off;
 	int ret;
 
-	if (!bc || ring < 0 || ring >= MTK_WED_TX_QUEUES)
+	if (!bc || bc->wed != dev || ring < 0 || ring >= MTK_WED_TX_QUEUES)
 		return -EINVAL;
 	wr = &dev->tx_ring[ring];
 	if (wr->desc_phys == 0 || upper_32_bits(wr->desc_phys) != 0U ||
@@ -307,7 +323,6 @@ static int zte_nnp_wed_tx_ring_setup(struct mtk_wed_device *dev, int ring,
 	/* `CP-M3-04`: Populate `wr->reg_base` so `wed.c` `q->wed_regs` hits exact BAR0 ring! */
 	wr->reg_base = reg_off;
 	wr->wpdma = regs;
-	wr->flags |= MTK_WED_RING_CONFIGURED;
 
 	bc->tx_reg_off = reg_off;
 	bc->wfdma_tx_regs = regs;
@@ -346,6 +361,7 @@ static int zte_nnp_wed_tx_ring_setup(struct mtk_wed_device *dev, int ring,
 			      ZTE_WFDMA_RING_CIDX_OFF;
 	bc->wfdma_tx_rd_bus = bc->pcie_bar0_bus_base + reg_off +
 			      ZTE_WFDMA_RING_DIDX_OFF;
+	first_setup = !bc->tx_ring_ready;
 	bc->tx_ring_ready = true;
 
 	/* Ensure Wi-Fi chip's own WFDMA ring registers carry `desc_phys` & `size` */
@@ -359,9 +375,24 @@ static int zte_nnp_wed_tx_ring_setup(struct mtk_wed_device *dev, int ring,
 	zte_nnp_woe_hw_band_apply_rings(bc);
 	if (!reset || !bc->tx_seeded) {
 		ret = zte_nnp_woe_tx_band_seed(bc);
-		if (ret)
+		if (ret) {
+			if (first_setup)
+				bc->tx_ring_ready = false;
 			return ret;
+		}
 	}
+
+	wr->flags |= MTK_WED_RING_CONFIGURED;
+
+	/*
+	 * On single-HIF MT7996, WED may start with only RX configured
+	 * for a secondary PHY. Enable its newly seeded TX ring without
+	 * restarting the other bands or reopening the gates during SER.
+	 */
+	if (first_setup && !reset && READ_ONCE(bc->started) &&
+	    !READ_ONCE(bc->parent->ser_in_progress))
+		zte_nnp_woe_hw_band_set_enable(bc, true);
+
 	return 0;
 }
 
@@ -554,8 +585,14 @@ static int zte_nnp_wed_msg_update(struct mtk_wed_device *dev, int cmd_id,
 			return -EINVAL;
 		ret = zte_nnp_wed_flow_fdb_touch(req->wcid, req->mac,
 						 req->ndev);
-		if (!ret)
+		if (!ret) {
 			w->fdb_touches++;
+		} else if (ret == -EXDEV) {
+			w->fdb_touch_moved++;
+			ret = 0;
+		} else if (ret == -ENOENT || ret == -EPERM) {
+			ret = 0;
+		}
 		return ret;
 	}
 
@@ -945,6 +982,12 @@ int zte_nnp_wed_rx_punt_dispatch(u8 hw_vport, struct sk_buff *skb, void *ctx)
 			parsed = true;
 
 			if (is_reo_trap) {
+				w->rx_reo_flag_cnt[reo_flag]++;
+				if (reo_flag == 1U)
+					w->rx_reo_pf_cnt[(dw3 >> 8) & 0x3U]++;
+				w->rx_reo_last_dw0 = dw0;
+				w->rx_reo_last_dw3 = dw3;
+				w->rx_reo_last_dw4 = dw4;
 				skip_recycle = ((dw0 & 0x3U) == 2U);
 				if (dw4 & BIT(18)) {
 					/* HW-reorder BAR trap: recycle slab PA and drop */
@@ -966,6 +1009,8 @@ int zte_nnp_wed_rx_punt_dispatch(u8 hw_vport, struct sk_buff *skb, void *ctx)
 						schedule_work(&w->ba_downgrade_work);
 					}
 				}
+			} else {
+				w->rx_reo_trap_0x63++;
 			}
 			w->rx_reo_trap_ok++;
 		} else if ((has_pm && trap_type == 0x62U) && skb->len >= 16U) {
@@ -1125,8 +1170,16 @@ static void zte_nnp_wed_start(struct mtk_wed_device *dev, u32 irq_mask)
 			writel((u32)bc->rx_ring_depth, bc->wfdma_rx_regs + 0x04U);
 		}
 		zte_nnp_woe_hw_band_apply_rings(bc);
-		if (bc->tx_ring_ready && !bc->tx_seeded)
-			(void)zte_nnp_woe_tx_band_seed(bc);
+		if (bc->tx_ring_ready && !bc->tx_seeded) {
+			int ret = zte_nnp_woe_tx_band_seed(bc);
+
+			if (ret) {
+				dev_err(w->dev, "band %u TX seed failed: %d\n", b, ret);
+				WRITE_ONCE(bc->started, false);
+				zte_nnp_woe_hw_band_set_enable(bc, false);
+				continue;
+			}
+		}
 		if (bc->rx_ring_ready && !bc->rx_seeded)
 			(void)zte_nnp_woe_rx_band_seed(bc);
 		WRITE_ONCE(bc->started, true);
@@ -1134,14 +1187,16 @@ static void zte_nnp_wed_start(struct mtk_wed_device *dev, u32 irq_mask)
 		zte_nnp_woe_hw_band_set_enable(bc, true);
 		any_started = true;
 	}
-	if (any_started && dev->wlan.offload_enable)
+	if (!any_started) {
+		dev->running = false;
+		return;
+	}
+	if (dev->wlan.offload_enable)
 		(void)dev->wlan.offload_enable(dev);
 	dev->running = true;
-	if (any_started) {
-		zte_nnp_wed_ba_bar_rearm(w);
-		zte_nnp_woe_rx_napi_enable(w);
-		zte_nnp_woe_rx_didx_timer_start(w);
-	}
+	zte_nnp_wed_ba_bar_rearm(w);
+	zte_nnp_woe_rx_napi_enable(w);
+	zte_nnp_woe_rx_didx_timer_start(w);
 	if (!w->is_zx279132 || w->ext_rx_spa_active)
 		schedule_delayed_work(&w->rx_recycle_work, 1);
 }

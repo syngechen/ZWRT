@@ -1,5 +1,6 @@
 'use strict';
 'require view';
+'require ui';
 'require zte-pon.api as api';
 
 function parseEvents(raw) {
@@ -239,7 +240,7 @@ return view.extend({
 	peersBadgeText: function() {
 		var d = this.peersData;
 		return (d && d.supported)
-			? _('ONUs found: %d').format(d.count || 0)
+			? _('Recorded ONUs (%d)').format((d.count || 0) + (d.replaced || 0))
 			: _('N/A');
 	},
 
@@ -260,9 +261,9 @@ return view.extend({
 						E('tr', {}, [
 							E('th', {}, _('ONU-ID')),
 							E('th', {}, _('Serial Number')),
-							E('th', {}, _('Registrations')),
-							E('th', {}, _('First Seen')),
-							E('th', {}, _('Last Registered')),
+							E('th', {}, _('ONU-ID Assignments')),
+							E('th', {}, _('First Recorded')),
+							E('th', {}, _('Last Recorded')),
 							E('th', {}, _('Note'))
 						])
 					]),
@@ -285,7 +286,7 @@ return view.extend({
 		return E('div', {}, [
 			body,
 			E('div', { 'class': 'zpon-card-sub', 'style': 'margin-top:8px;' },
-				_('Recording since %s · replaced: %d · registrations heard since the driver was loaded: %d')
+				_('History since %s · %d replaced · %d assignments since reset')
 					.format(fmtPeerTime(d.since), d.replaced || 0, d.assign_rx || 0))
 		]);
 	},
@@ -333,8 +334,8 @@ return view.extend({
 		var peersCard = E('section', { 'class': 'zpon-card' }, [
 			E('div', { 'class': 'zpon-card-header' }, [
 				E('div', {}, [
-					E('h3', { 'class': 'zpon-card-title' }, _('ONUs on This PON Port')),
-					E('div', { 'class': 'zpon-card-sub' }, _('Every ONU is listed once, after it has registered with the OLT while this unit was listening. ONUs that stayed online all the time are not visible, so the number is a minimum that grows over time.'))
+					E('h3', { 'class': 'zpon-card-title' }, _('ONU-ID Assignment History')),
+					E('div', { 'class': 'zpon-card-sub' }, _('NNP counts only ONU-ID assignments accepted by this unit. The table includes saved history. After clearing, an online unit can show its ID with a count of zero until the next assignment.'))
 				]),
 				E('div', { 'class': 'zpon-toolbar' }, [
 					peersBadge,
@@ -352,14 +353,40 @@ return view.extend({
 						'class': 'zpon-btn zpon-btn-danger',
 						'click': function(ev) {
 							var b = ev.currentTarget;
-							if (!confirm(_('Forget all recorded ONUs? This cannot be undone.')))
-								return;
-							b.disabled = true;
-							api.execMgr('clear-peers').then(function() {
-								return self.refreshPeers(peersBadge);
-							}).catch(function(err) {
-								api.notify('error', _('Error: %s').format(err && err.message ? err.message : String(err)));
-							}).then(function() { b.disabled = false; });
+							var cancelBtn = E('button', {
+								'type': 'button',
+								'class': 'btn zpon-btn',
+								'click': ui.hideModal
+							}, _('Cancel'));
+							var confirmBtn = E('button', {
+								'type': 'button',
+								'class': 'btn zpon-btn zpon-btn-danger',
+								'click': function() {
+									if (confirmBtn.disabled)
+										return;
+									b.disabled = true;
+									cancelBtn.disabled = true;
+									confirmBtn.disabled = true;
+									confirmBtn.classList.add('spinning');
+									api.execMgr('clear-peers').then(function() {
+										ui.hideModal();
+										return self.refreshPeers(peersBadge);
+									}).catch(function(err) {
+										ui.hideModal();
+										api.notify('error', _('Error: %s').format(err && err.message ? err.message : String(err)));
+									}).then(function() {
+										b.disabled = false;
+									});
+								}
+							}, _('Clear'));
+
+							ui.showModal(_('Confirm Action'), [
+								E('p', {}, _('Forget all recorded ONUs? This cannot be undone.')),
+								E('div', { 'class': 'button-row' }, [
+									cancelBtn,
+									confirmBtn
+								])
+							], 'cbi-modal', 'zpon-modal');
 						}
 					}, _('Clear'))
 				])

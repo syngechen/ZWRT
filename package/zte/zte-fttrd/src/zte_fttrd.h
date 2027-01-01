@@ -847,7 +847,10 @@ struct fttr_ctx {
 	uint8_t host_mac[6];
 	bool hw_ready;
 	bool laser_on;
-	bool sysfs_synced;
+	bool hw_upstream_checked;
+	bool device_hairpin_synced;
+	bool bridge_hairpin_synced;
+	bool onu_mask_synced;
 	uint32_t last_onu_mask;
 	bool last_hairpin;
 	bool last_hw_upstream;
@@ -1078,6 +1081,7 @@ void omci_olt_close(struct fttr_ctx *ctx);
 
 /* zte_fttrd.c */
 bool fttr_g301_auto_olt_led(void);
+bool fttr_g301_olt_led_manual_assigned(void);
 void fttr_sync_datapath_sysfs(struct fttr_ctx *ctx, bool force);
 void fttr_flush_onu_datapath(uint8_t onu_id);
 void fttr_schedule_relight(struct fttr_ctx *ctx, int delay_ms);

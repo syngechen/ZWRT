@@ -12,6 +12,7 @@
 #define NNP_PON_H
 
 #include "nnp_flow_table.h"
+#include "nnp_fw_hal.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -26,9 +27,9 @@ extern "C" {
 #define NNP_PON_MODE_XGSPON        8U
 
 /* PON TX `metadata[4]` & IDM Queue 0 OMCI / OAM hardware constants (`M2`) */
-#define NNP_PON_DEFAULT_HW_PORT    6U
+#define NNP_PON_DEFAULT_HW_PORT    NNP_FW_PON_UPLINK_HW_PORT
 #define NNP_PON_ALT_HW_PORT        0U
-#define NNP_PON_TX_META4_EN        0x08000000U
+#define NNP_PON_TX_META4_EN        NNP_FW_PON_TX_META4_ENABLE_BIT
 #define NNP_PON_TX_IDLE_META4      0x080003ffU
 #define NNP_PON_OMCC_DEFAULT_GEM   0x03ffU
 #define NNP_PON_OMCI_Q0_META0_BARE (NNP_LEG_IDM_TX_CTRL_BASE | 0x1U)
@@ -303,6 +304,7 @@ struct nnp_pon_ploam_out {
 };
 
 void nnp_pon_ploam_fsm_init(struct nnp_pon_ploam_fsm *fsm, uint8_t pon_mode);
+void nnp_pon_ploam_reset_activation(struct nnp_pon_ploam_fsm *fsm);
 void nnp_pon_ploam_set_credentials(struct nnp_pon_ploam_fsm *fsm,
 				   const uint8_t sn8[8],
 				   const uint8_t regid36[36],

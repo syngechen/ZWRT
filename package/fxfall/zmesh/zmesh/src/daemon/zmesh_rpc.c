@@ -946,7 +946,7 @@ static void rpc_handle_roam_trigger(struct zmeshd_state *st, const char *req,
 	bool force_hard = false;
 	const char *dst_ssid;
 	size_t ccnt, ci;
-	int tmr_iv = 0, hooks;
+	int tmr_iv = 0, hooks, channel;
 	uint64_t now_ms = zmesh_mono_ms();
 	zmesh_err_t rc;
 
@@ -991,7 +991,14 @@ static void rpc_handle_roam_trigger(struct zmeshd_state *st, const char *req,
 	else
 		rreq.disassoc_timer = force_hard ? 100U : 0U;
 
-	rreq.dst_channel = bssid_channel(st, rreq.dst_bssid);
+	channel = bssid_channel(st, rreq.dst_bssid, NULL);
+	if (channel < 0) {
+		(void)snprintf(resp, resp_sz,
+			       "{\"jsonrpc\":\"2.0\",\"result\":{\"ok\":false,\"sta_mac\":\"%s\","
+			       "\"error\":\"target_unavailable\",\"frames_sent\":0}}\n", esta);
+		return;
+	}
+	rreq.dst_channel = (uint8_t)channel;
 	dst_ssid = st->intent.ssid;
 	ccnt = zmeshd_collect_roam_cand_pool(st);
 	for (ci = 0U; ci < ccnt; ++ci) {
@@ -1003,7 +1010,7 @@ static void rpc_handle_roam_trigger(struct zmeshd_state *st, const char *req,
 			dst_ssid = cb->ssid;
 			if (zmesh_build_11k_nr_body(cb->bssid, cb->band, cb->channel,
 						    cb->bw_mhz, cb->is_he,
-						    st->effective_11r && cb->has_11r,
+						    zmeshd_candidate_ft(cb, st->effective_11r),
 						    true, prefs[0], NULL, 0U,
 						    rreq.cand_nr_hex[0],
 						    sizeof(rreq.cand_nr_hex[0])) == 16U) {
@@ -1041,7 +1048,7 @@ static void rpc_handle_roam_trigger(struct zmeshd_state *st, const char *req,
 			continue;
 		if (zmesh_build_11k_nr_body(cb->bssid, cb->band, cb->channel,
 					    cb->bw_mhz, cb->is_he,
-					    st->effective_11r && cb->has_11r,
+					    zmeshd_candidate_ft(cb, st->effective_11r),
 					    true, prefs[rreq.cand_count], NULL, 0U,
 					    rreq.cand_nr_hex[rreq.cand_count],
 					    sizeof(rreq.cand_nr_hex[0])) == 16U) {
@@ -1141,10 +1148,10 @@ static void format_roam_status_json(struct zmeshd_state *st, char *out, size_t o
 		zmesh_format_mac(cb->bssid, mac2);
 		zmesh_json_escape(essid, sizeof(essid), cb->ssid);
 		(void)zmesh_build_11k_nr_body(cb->bssid, cb->band, cb->channel, cb->bw_mhz,
-					      cb->is_he, st->effective_11r && cb->has_11r,
+					      cb->is_he, zmeshd_candidate_ft(cb, st->effective_11r),
 					      false, 0U, NULL, 0U, nr26, sizeof(nr26));
 		(void)zmesh_build_11k_nr_body(cb->bssid, cb->band, cb->channel, cb->bw_mhz,
-					      cb->is_he, st->effective_11r && cb->has_11r,
+					      cb->is_he, zmeshd_candidate_ft(cb, st->effective_11r),
 					      true, 0xFFU, NULL, 0U, btm32, sizeof(btm32));
 		off += (size_t)snprintf(
 			out + off, out_sz - off,
@@ -1522,8 +1529,24 @@ static void rpc_handle_node_action(struct zmeshd_state *st, const char *req,
 					if (kind == ZMESH_ACT_STEER && act_ir.steer_flags == 0U)
 						act_ir.steer_flags = st->roam_cfg.roam_force ?
 							ZMESH_STEER_F_HARD : ZMESH_STEER_F_SOFT;
-					if (kind == ZMESH_ACT_STEER && act_ir.channel == 0U)
-						act_ir.channel = bssid_channel(st, act_ir.target_bssid);
+					if (kind == ZMESH_ACT_STEER) {
+						int target_band;
+						int channel = bssid_channel(st, act_ir.target_bssid,
+									    &target_band);
+
+						if (channel < 0) {
+							err_str = "target_unavailable";
+							break;
+						}
+						if (act_ir.channel == 0U)
+							act_ir.channel = (uint8_t)channel;
+						if (target_band >= 0 &&
+						    !zmesh_is_valid_primary_channel((uint8_t)target_band,
+										    act_ir.channel)) {
+							err_str = "target_channel_unknown";
+							break;
+						}
+					}
 
 					build_host_api(st, &host);
 					rc = zmeshd_ir_exec_action(&st->ir, &host,

@@ -30,14 +30,16 @@ static void prov_timer_cb(struct uloop_timeout *t)
 
 static struct uloop_timeout g_prov_timer = { .cb = prov_timer_cb };
 
-static void write_sysfs_str(const char *path, const char *val)
+static bool write_sysfs_str(const char *path, const char *val)
 {
 	int fd = open(path, O_WRONLY | O_CLOEXEC);
+	size_t len = strlen(val);
+	ssize_t n;
 
 	if (fd < 0)
-		return;
-	(void)write(fd, val, strlen(val));
-	close(fd);
+		return false;
+	n = write(fd, val, len);
+	return close(fd) == 0 && n == (ssize_t)len;
 }
 
 #define FTTR_UP_HW		"/sys/class/net/fttr0/device/fttr_up_hw"
@@ -100,7 +102,7 @@ static void fttr_sync_hw_upstream(struct fttr_ctx *ctx, bool force)
 	int64_t now = fttr_mono_sec();
 	int err;
 
-	if (!force && ctx->sysfs_synced && on == ctx->last_hw_upstream) {
+	if (!force && ctx->hw_upstream_checked && on == ctx->last_hw_upstream) {
 		if (!on || now < ctx->hw_upstream_next)
 			return;
 		if (fttr_up_hw_active()) {
@@ -114,6 +116,7 @@ static void fttr_sync_hw_upstream(struct fttr_ctx *ctx, bool force)
 		fprintf(stderr, "zte-fttrd: hw_upstream is on but not active (%s); upstream stays on the CPU\n",
 			fttr_up_hw_error(err));
 	ctx->hw_upstream_err = err;
+	ctx->hw_upstream_checked = true;
 	ctx->last_hw_upstream = on;
 	ctx->hw_upstream_next = now + FTTR_UP_HW_CHECK_S;
 }
@@ -163,8 +166,10 @@ static void fttr_sync_mcast_uc(struct fttr_ctx *ctx, bool need)
 
 void fttr_sync_datapath_sysfs(struct fttr_ctx *ctx, bool force)
 {
+	const char *hp = ctx->cfg.hairpin ? "1\n" : "0\n";
 	uint32_t mask = 0;
 	bool mc_uc = false;
+	bool refresh;
 	char buf[24];
 
 	for (int i = 0; i < FTTR_MAX_ONUS; i++) {
@@ -177,22 +182,25 @@ void fttr_sync_datapath_sysfs(struct fttr_ctx *ctx, bool force)
 	fttr_sync_mcast_uc(ctx, mc_uc);
 	fttr_sync_hw_upstream(ctx, force);
 
-	if (!force && ctx->sysfs_synced &&
-	    mask == ctx->last_onu_mask &&
-	    ctx->cfg.hairpin == ctx->last_hairpin)
-		return;
-
-	write_sysfs_str("/sys/class/net/fttr0/device/fttr_hairpin",
-			ctx->cfg.hairpin ? "1\n" : "0\n");
-	write_sysfs_str("/sys/class/net/fttr0/brport/hairpin_mode",
-			ctx->cfg.hairpin ? "1\n" : "0\n");
-
-	snprintf(buf, sizeof(buf), "0x%08x\n", mask);
-	write_sysfs_str("/sys/class/net/fttr0/device/fttr_onu_mask", buf);
+	/* brport can appear after fttr0. Retry only failed writes on the
+	 * next poll, as rewriting fttr_onu_mask dirties the entire FTTR FDB.
+	 */
+	refresh = force || mask != ctx->last_onu_mask ||
+		  ctx->cfg.hairpin != ctx->last_hairpin;
+	if (refresh || !ctx->device_hairpin_synced)
+		ctx->device_hairpin_synced =
+			write_sysfs_str("/sys/class/net/fttr0/device/fttr_hairpin", hp);
+	if (refresh || !ctx->bridge_hairpin_synced)
+		ctx->bridge_hairpin_synced =
+			write_sysfs_str("/sys/class/net/fttr0/brport/hairpin_mode", hp);
+	if (refresh || !ctx->onu_mask_synced) {
+		snprintf(buf, sizeof(buf), "0x%08x\n", mask);
+		ctx->onu_mask_synced =
+			write_sysfs_str("/sys/class/net/fttr0/device/fttr_onu_mask", buf);
+	}
 
 	ctx->last_onu_mask = mask;
 	ctx->last_hairpin = ctx->cfg.hairpin;
-	ctx->sysfs_synced = true;
 }
 
 void fttr_flush_onu_datapath(uint8_t onu_id)
@@ -282,22 +290,25 @@ static bool board_is(const char *name)
 	return !strcmp(buf, name);
 }
 
-/* G301 has function = "olt" without a color. Keep the existing :olt name
- * and leave any saved LuCI / system LED assignment in control. */
-bool fttr_g301_auto_olt_led(void)
+/* G301 exposes function = "olt" as green:olt (and legacy :olt before LED color
+ * properties were added). Leave any saved LuCI / system LED assignment in
+ * control for either sysfs name. */
+bool fttr_g301_olt_led_manual_assigned(void)
 {
 	struct uci_context *u;
 	struct uci_package *pkg = NULL;
 	struct uci_element *e;
-	bool allow = false;
+	bool manual = false;
 
 	if (!board_is("zte,g301"))
 		return false;
 	u = uci_alloc_context();
 	if (!u)
-		return false;
-	if (uci_load(u, "system", &pkg) != UCI_OK)
+		return true;
+	if (uci_load(u, "system", &pkg) != UCI_OK) {
+		manual = true;
 		goto out;
+	}
 	uci_foreach_element(&pkg->sections, e) {
 		struct uci_section *s = uci_to_section(e);
 		const char *name;
@@ -305,13 +316,22 @@ bool fttr_g301_auto_olt_led(void)
 		if (strcmp(s->type, "led"))
 			continue;
 		name = uci_lookup_option_string(u, s, "sysfs");
-		if (name && !strcmp(name, ":olt"))
+		if (name && (!strcmp(name, ":olt") ||
+			     !strcmp(name, "green:olt"))) {
+			manual = true;
 			goto out;
+		}
 	}
-	allow = true;
 out:
 	uci_free_context(u);
-	return allow;
+	return manual;
+}
+
+bool fttr_g301_auto_olt_led(void)
+{
+	if (!board_is("zte,g301"))
+		return false;
+	return !fttr_g301_olt_led_manual_assigned();
 }
 
 static void load_uci_config(struct fttr_ctx *ctx)
