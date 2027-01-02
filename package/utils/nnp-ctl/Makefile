@@ -9,7 +9,7 @@ include $(TOPDIR)/rules.mk
 
 PKG_NAME:=nnp-ctl
 PKG_VERSION:=3.4.0
-PKG_RELEASE:=5
+PKG_RELEASE:=6
 PKG_LICENSE:=GPL-2.0-only
 
 include $(INCLUDE_DIR)/package.mk
@@ -63,6 +63,7 @@ define Build/Prepare
 	$(CP) ./files/dbg/nnp-ab-compare.sh $(PKG_BUILD_DIR)/dbg/
 	$(CP) ./files/dbg/nnp-xlate-ab-diag.sh $(PKG_BUILD_DIR)/dbg/
 	$(CP) ./files/dbg/verify_fttr_132_datapath.sh $(PKG_BUILD_DIR)/dbg/
+	$(CP) ./files/dbg/nnp_tun_diag.sh $(PKG_BUILD_DIR)/dbg/
 	$(CP) ./files/dbg/scapy_nat46_nat64_vectors.py $(PKG_BUILD_DIR)/dbg/
 endef
 
@@ -112,6 +113,7 @@ define Package/nnp-ctl/install
 	$(INSTALL_BIN) $(PKG_BUILD_DIR)/dbg/nnp-ab-compare.sh $(1)/usr/bin/nnp-ab-compare.sh
 	$(INSTALL_BIN) $(PKG_BUILD_DIR)/dbg/nnp-xlate-ab-diag.sh $(1)/usr/bin/nnp-xlate-ab-diag.sh
 	$(INSTALL_BIN) $(PKG_BUILD_DIR)/dbg/verify_fttr_132_datapath.sh $(1)/usr/bin/verify_fttr_132_datapath.sh
+	$(INSTALL_BIN) $(PKG_BUILD_DIR)/dbg/nnp_tun_diag.sh $(1)/usr/bin/nnp_tun_diag.sh
 	$(INSTALL_BIN) $(PKG_BUILD_DIR)/dbg/scapy_nat46_nat64_vectors.py $(1)/usr/bin/scapy_nat46_nat64_vectors.py
 endef
 
