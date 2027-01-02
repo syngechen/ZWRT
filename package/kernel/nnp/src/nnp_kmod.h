@@ -81,6 +81,10 @@ struct nnp_ft_parsed_acts {
 	bool has_police;
 	bool is_4in6_encap;
 	bool is_4in6_decap;
+	bool is_soe_tx;
+	u8   soe_base_q4;
+	u16  soe_tunnel_id;
+	u16  soe_mtu16;
 	u32  police_cir_kbps;
 	u32  police_cbs_bytes;
 	u32  tnl_src6[4];
@@ -604,37 +608,71 @@ struct nnp_kmod_priv {
 	int idm_irq;
 	int l2_br_ifindex;
 #define NNP_MAX_L2_BRIDGES     8U
+#define NNP_L2B_H_MAX_VLANS    8U
+#define NNP_L2B_H_MCAST_MAX    32U
 #define NNP_L2_PSEUDO_VID_TOP  4094U
 #define NNP_L2_PSEUDO_VID_MIN  4080U
 	struct {
 		bool active;
 		bool is_primary;
 		bool subif_only;
+		bool is_pon_br;
+		bool lan_strict_untagged;
 		int  br_ifindex;
 		u16  untagged_vid12;
+		u16  pon_vid12;
+		u16  pon_mcast_vid12;
+		u16  lan_subif_vid12;
 		u8   port_count;
 	} l2_bridges[NNP_MAX_L2_BRIDGES];
 	u64 l2_port_retry;
 	u16 port_default_vid12[NNP_SDT0_MAX_PORTS];
+	u8  port_strict_untagged[NNP_SDT0_MAX_PORTS];
+	bool pon_l2b_enabled;
 	u16 l2_subif_sink_vid12;
 	u16 br_pseudo_vid_ref[16];
 	struct {
 		bool active;
 		bool is_primary;
 		bool subif_only;
+		bool is_pon_br;
+		bool lan_strict_untagged;
 		int  br_ifindex;
 		u16  untagged_vid12;
+		u16  pon_vid12;
+		u16  pon_mcast_vid12;
+		u16  lan_subif_vid12;
 		u8   port_count;
 	} l2_sync_old[NNP_MAX_L2_BRIDGES], l2_sync_new[NNP_MAX_L2_BRIDGES];
 	struct {
 		int  br_ifindex;
 		u8   direct_cnt;
 		u8   subif_cnt;
+		u8   pon_uc_cnt;
+		u8   pon_mc_cnt;
 		u16  subif_vid;
+		u16  pon_uc_vid;
+		u16  pon_mc_vid;
 		bool mixed_subif_vid;
+		bool vlan_filtering;
 		u64  direct_hp_mask;
 		u64  subif_hp_mask;
 	} l2_sync_cands[NNP_MAX_L2_BRIDGES * 2U];
+	seqlock_t l2b_h_snap_lock;
+	struct {
+		bool active;
+		bool rx_only;
+		bool sole_lan_untagged;
+		int  br_ifindex;
+		int  pon_ifindex;
+		int  sole_lan_ifindex;
+		u16  br_vid;
+		u16  pon_vid;
+		u16  lan_key_vid;
+		u8   sole_lan_hp;
+		u64  untagged_lan_hp_mask;
+		u64  tagged_lan_hp_mask;
+	} l2b_h_vlans[NNP_L2B_H_MAX_VLANS], l2b_h_sync_new[NNP_L2B_H_MAX_VLANS];
 	u32 profile_switches;
 	u32 rx_group_mask[3];
 	bool local_napi_enabled;
@@ -661,10 +699,16 @@ struct nnp_kmod_priv {
 		bool active;
 		bool has_stat;
 		bool ext_learned;
+		bool pon_uplink;
+		bool pon_llid0;
 		u8   flush_failures;
+		u8   vlan_op;
 		u8   dmac[6];
 		u16  vid12;
 		u16  br_raw_vid;
+		u16  egress_tci16;
+		u16  pon_gem_id16;
+		u16  pon_qid9;
 		u8   hw_port;
 		u16  stat_id;
 		int  ifindex;
@@ -674,13 +718,32 @@ struct nnp_kmod_priv {
 	} l2_fdb_shadow[1024];
 	struct {
 		bool active;
+		bool pon_mcast;
 		u8   addr[6];
 		u8   flush_failures;
+		u8   vlan_op;
 		u16  vid12;
+		u16  egress_tci16;
 		int  br_ifindex;
 		u64  port_mask;
 		int  non_wired_ifidx[8];
 	} mdb_shadow[32];
+	/* `l2b_h` Q5 IGMPv2/v3 bypass multicast offload (RFC 2236 260s aging) */
+	spinlock_t l2b_h_igmp_lock;
+	struct list_head l2b_h_igmp_q;
+	u32  l2b_h_igmp_q_len;
+	struct work_struct l2b_h_igmp_work;
+	struct {
+		bool active;
+		u8   dmac[6];
+		u8   dst_hw_port;
+		u8   vlan_op;
+		u16  pon_vid;
+		u16  br_vid;
+		u16  egress_tci16;
+		int  br_ifindex;
+		unsigned long last_report_jiffies;
+	} l2b_h_mcast[NNP_L2B_H_MCAST_MAX];
 	/* ZX279201A FTTR (`fttr0`, `UNI 56`, TPID `0x0702`) HW offload state */
 	spinlock_t fttr_fdb_lock;
 	struct work_struct fttr_sync_work;
@@ -691,6 +754,9 @@ struct nnp_kmod_priv {
 	bool fttr_onu_mask_set;
 	u32  fttr_onu_mask;
 	u8   fttr_roam_gen4;
+	u16  fttr_onu_gem[32];
+	atomic64_t fttr_hp_drops;
+	atomic64_t fttr_hp_fanout;
 #define NNP_FTTR_FDB_MAX 128U
 	struct {
 		bool active;
@@ -712,7 +778,41 @@ struct nnp_kmod_priv {
 	bool inetaddr_nb_registered;
 	struct notifier_block inet6addr_nb;
 	bool inet6addr_nb_registered;
+	struct notifier_block netevent_nb;
+	bool netevent_nb_registered;
+
+	/* SOE (Smart Offload Engine) zero-sk_buff datapath hooks */
+	void *soe_ctx;
+	bool (*soe_rx_cb)(void *soe_ctx, u8 idm_q, u16 rx_buf_idx,
+			  u32 w1, u32 m3);
+	void (*soe_rx_flush_cb)(void *soe_ctx, u8 idm_q);
+	void (*soe_tx_reclaim_batch_cb)(void *soe_ctx,
+					const u16 *slab_ids, u16 slab_cnt,
+					const u16 *rx_ids, const u8 *rx_qs,
+					u16 rx_cnt);
+	u32 (*soe_napi_poll_cb)(void *soe_ctx, u8 group, u32 budget);
+	bool (*soe_napi_arm_cb)(void *soe_ctx, u8 group);
+	bool rx_irq_fired[3];
+	bool rx_irq_masked[3];
+	u32  rx_hot_mask[3];
 };
+
+struct nnp_soe_tx_desc {
+	dma_addr_t dma;
+	u16 len;
+	u16 slab_idx;
+	u8  dst_port6;
+	u8  is_pon;
+	u8  is_rx_pool;
+	u8  idm_q;
+	u32 meta4;
+};
+
+void nnp_idm_soe_repost_batch(struct nnp_kmod_priv *vpriv,
+			      const u16 *buf_ids, u16 cnt);
+u16 nnp_idm_tx_submit_soe_batch(struct nnp_kmod_priv *vpriv,
+				const struct nnp_soe_tx_desc *descs,
+				u16 count);
 static_assert(offsetof(struct nnp_kmod_priv, base) == 0,
 	      "nnp_kmod_priv.base must be at offset 0");
 
@@ -725,6 +825,16 @@ static inline const struct nnp_kmod_priv *
 nnp_from_base_const(const struct nnp_priv *priv)
 {
 	return container_of(priv, struct nnp_kmod_priv, base);
+}
+
+static inline bool nnp_is_wifi_in_hw_port(const struct nnp_kmod_priv *vpriv,
+					  u8 hw_port)
+{
+	if (vpriv->base.is_zx279132)
+		return (hw_port >= 49U && hw_port <= 50U) ||
+		       (hw_port >= 16U && hw_port <= 47U);
+	return (hw_port >= 49U && hw_port <= 53U) ||
+	       (hw_port >= 16U && hw_port <= 18U);
 }
 
 static inline u64 nnp_rx_sum_packets_ok(const struct nnp_kmod_priv *vpriv)
@@ -859,5 +969,7 @@ void nnp_ctl_tun_v2_debugfs_show(struct seq_file *m,
 				 const struct nnp_kmod_priv *vpriv);
 int nnp_flow_offload_debugfs_show(struct seq_file *m,
 				  struct nnp_kmod_priv *vpriv);
+u32 nnp_kmod_flush_pon_l2b_locked(struct nnp_kmod_priv *vpriv);
+void nnp_kmod_queue_l2_fdb_resync(struct nnp_kmod_priv *vpriv);
 
 #endif /* __NNP_KMOD_H__ */
